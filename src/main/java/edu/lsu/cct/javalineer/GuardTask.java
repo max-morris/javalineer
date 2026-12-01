@@ -384,9 +384,10 @@ final class GuardTask extends CompletableFuture<Void> {
                     if (tr.running == null) {
                         tr.loop(succ);
                     } else {
-                        // An executor which runs a submission synchronously (DebugPool, called outside its loop)
-                        // can run this inside another loop on the same thread. Unbounded (no J1 flush): a flush here
-                        // would submit synchronously again, one level deeper per flush.
+                        // An executor which runs a submission synchronously can run this inside another loop on the
+                        // same thread (MyPool.runOne called inside a task; not DebugPool, which runs a submission
+                        // synchronously only where no body and no loop of its own is on the thread). Unbounded (no J1
+                        // flush): a flush here would submit synchronously again, one level deeper per flush.
                         succ.handOff_(Long.MAX_VALUE);
                     }
                 });

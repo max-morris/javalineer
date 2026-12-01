@@ -48,6 +48,7 @@ public class Pool {
             ((ExecutorService) old).shutdown();
         }
         thePool = newPool instanceof CountingExecutor ? newPool : new CountingExecutor(newPool);
+        debugPool = debugPoolOf(thePool);
         drainGatePool = gatePoolOf(thePool);
         drainWaitQueue = drainGatePool == null ? null : drainGatePool.getQueue();
     }
@@ -143,6 +144,32 @@ public class Pool {
 
     public static void execute(Runnable task) {
         thePool.execute(task);
+    }
+
+    /**
+     * The executor when it is a {@link DebugPool}, else null. A plain field, read on every acquisition that runs inline
+     * (see {@link #drainDeferred}): setPool is for use when nothing runs, and a thread started after it sees the write.
+     */
+    private static DebugPool debugPool = debugPoolOf(thePool);
+
+    private static DebugPool debugPoolOf(Executor e) {
+        if (e instanceof CountingExecutor) {
+            e = ((CountingExecutor) e).delegate;
+        }
+        return e instanceof DebugPool ? (DebugPool) e : null;
+    }
+
+    /**
+     * Called by {@link Guard} when an acquisition that ran inline on this thread returns. Under the debug pool it runs
+     * the tasks submitted inside bodies on this thread, if the thread is now outside every body and outside the debug
+     * pool's loop: such tasks wait until then (see {@link DebugPool}). Under every other pool it does nothing beyond
+     * one read of a static field.
+     */
+    static void drainDeferred() {
+        DebugPool d = debugPool;
+        if (d != null) {
+            d.drainDeferred();
+        }
     }
 
     /**

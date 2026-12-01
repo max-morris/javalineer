@@ -108,9 +108,12 @@ public class Guard implements Comparable<Guard> {
         var prev = next.getAndSet(gTask);
         if (prev == null) {
             gTask.run();
+            // Under the debug pool, tasks submitted inside the body run now, after the release (see DebugPool).
+            Pool.drainDeferred();
         } else {
             if (!prev.link(gTask)) {
                 gTask.run();
+                Pool.drainDeferred();
             }
         }
         return gTask;
@@ -204,6 +207,9 @@ public class Guard implements Comparable<Guard> {
         
         // Kick the whole thing off
         gs.get(0).dummyRunGuarded(guardTasks.get(0));
+        // Under the debug pool, tasks submitted inside the body, if it ran here, run now, after the release (see
+        // DebugPool).
+        Pool.drainDeferred();
         
         return done;
     }
