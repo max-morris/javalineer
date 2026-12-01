@@ -1,5 +1,9 @@
 package edu.lsu.cct.javalineer;
 
+import java.lang.invoke.MethodHandle;
+import java.lang.invoke.MethodHandles;
+import java.lang.invoke.MethodType;
+import java.lang.invoke.SwitchPoint;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.Map;
@@ -48,6 +52,7 @@ public class Pool {
             ((ExecutorService) old).shutdown();
         }
         thePool = newPool instanceof CountingExecutor ? newPool : new CountingExecutor(newPool);
+        setDebugPool(debugPoolOf(thePool));
         drainGatePool = gatePoolOf(thePool);
         drainWaitQueue = drainGatePool == null ? null : drainGatePool.getQueue();
     }
@@ -143,6 +148,90 @@ public class Pool {
 
     public static void execute(Runnable task) {
         thePool.execute(task);
+    }
+
+    /**
+     * The executor when it is a {@link DebugPool}, else null. A plain field: setPool is for use when nothing runs, and
+     * a thread started after it sees the write. Written only by {@link #setDebugPool}, which invalidates
+     * {@link #NO_DEBUG_POOL} before it writes a DebugPool here: whenever the field is non-null, no thread observes
+     * NO_DEBUG_POOL as valid.
+     */
+    private static DebugPool debugPool;
+
+    /**
+     * Valid until a DebugPool first becomes the executor (at class initialization or through setPool), invalid ever
+     * after. While it is valid, {@link #drainDeferred} calls an empty method handle, which the JIT compiles to nothing:
+     * under the other pools the inline path of an acquisition reads no field and takes no branch for the hook (a read of
+     * debugPool there, one load and a branch per inline acquisition, cost 0.35 to 1.1 ns on the uncontended benchmark).
+     * Interpreted and C1 code still runs the method handle, a few calls per acquisition, until C2 compiles the caller.
+     * <p>
+     * Invalidation discards the compiled code that relied on it (SwitchPoint.invalidateAll: once that returns, no thread
+     * observes it as valid). So a DebugPool installed by setPool after startup is drained as one chosen at startup is,
+     * even when setPool is called inside a body: the frames of the enclosing acquisitions resume in code that reads
+     * debugPool.
+     */
+    private static final SwitchPoint NO_DEBUG_POOL = new SwitchPoint();
+
+    /** {@link #drainDeferredSlow} behind {@link #NO_DEBUG_POOL}: does nothing while NO_DEBUG_POOL is valid. */
+    private static final MethodHandle DRAIN_HOOK = drainHook();
+
+    static {
+        setDebugPool(debugPoolOf(thePool));
+    }
+
+    private static MethodHandle drainHook() {
+        MethodType type = MethodType.methodType(void.class);
+        try {
+            MethodHandle slow = MethodHandles.lookup().findStatic(Pool.class, "drainDeferredSlow", type);
+            return NO_DEBUG_POOL.guardWithTest(MethodHandles.empty(type), slow);
+        } catch (ReflectiveOperationException e) {
+            throw new ExceptionInInitializerError(e);
+        }
+    }
+
+    /** Sets {@link #debugPool}, after invalidating {@link #NO_DEBUG_POOL} if d is a DebugPool (see there). */
+    private static void setDebugPool(DebugPool d) {
+        if (d != null && !NO_DEBUG_POOL.hasBeenInvalidated()) {
+            SwitchPoint.invalidateAll(new SwitchPoint[] { NO_DEBUG_POOL });
+        }
+        debugPool = d;
+    }
+
+    private static DebugPool debugPoolOf(Executor e) {
+        if (e instanceof CountingExecutor) {
+            e = ((CountingExecutor) e).delegate;
+        }
+        return e instanceof DebugPool ? (DebugPool) e : null;
+    }
+
+    /**
+     * Called by {@link Guard} when an acquisition that ran inline on this thread returns. Under the debug pool it runs
+     * the tasks submitted inside bodies on this thread, if the thread is now outside every body and outside the debug
+     * pool's loop: such tasks wait until then (see {@link DebugPool}). Under every other pool it does nothing: no work
+     * at all while no DebugPool has been the executor (see {@link #NO_DEBUG_POOL}), one read of a static field after.
+     */
+    static void drainDeferred() {
+        try {
+            DRAIN_HOOK.invokeExact();
+        } catch (RuntimeException | Error e) {
+            throw e;
+        } catch (Throwable t) {
+            // drainDeferredSlow declares no checked exception.
+            throw new AssertionError(t);
+        }
+    }
+
+    /** The work of {@link #drainDeferred} once a DebugPool has been the executor. */
+    private static void drainDeferredSlow() {
+        DebugPool d = debugPool;
+        if (d != null) {
+            d.drainDeferred();
+        }
+    }
+
+    /** Whether d is the executor, so that {@link #drainDeferred} drains it. */
+    static boolean isDebugPool(DebugPool d) {
+        return debugPool == d;
     }
 
     /**

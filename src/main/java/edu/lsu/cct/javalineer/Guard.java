@@ -108,9 +108,12 @@ public class Guard implements Comparable<Guard> {
         var prev = next.getAndSet(gTask);
         if (prev == null) {
             gTask.run();
+            // Under the debug pool, tasks submitted inside the body run now, after the release (see DebugPool).
+            Pool.drainDeferred();
         } else {
             if (!prev.link(gTask)) {
                 gTask.run();
+                Pool.drainDeferred();
             }
         }
         return gTask;
@@ -179,16 +182,20 @@ public class Guard implements Comparable<Guard> {
             GuardTask.assertLocked(gs);
 
             // Never throws, so the guards below are always released. Counted as a body, as run_ counts a user
-            // task's, so that a single-guard acquisition nested in it defers its successors (GuardTask.free_).
+            // task's, so that a single-guard acquisition nested in it defers its successors (GuardTask.free_). The
+            // count stays up over the release too, which submits a successor while later guards are still held:
+            // code that runs there (the debug pool, an executor that acquires guards) must treat it as a body.
             tr.bodies++;
             try {
-                Pool.runCapturing(r, done);
+                try {
+                    Pool.runCapturing(r, done);
+                } finally {
+                    tr.held = outerHeld;
+                }
+                GuardTask.releaseAll(guardTasks);
             } finally {
                 tr.bodies--;
-                tr.held = outerHeld;
             }
-
-            GuardTask.releaseAll(guardTasks);
         });
 
         // Prior tasks, each calls the next
@@ -204,6 +211,9 @@ public class Guard implements Comparable<Guard> {
         
         // Kick the whole thing off
         gs.get(0).dummyRunGuarded(guardTasks.get(0));
+        // Under the debug pool, tasks submitted inside the body, if it ran here, run now, after the release (see
+        // DebugPool).
+        Pool.drainDeferred();
         
         return done;
     }
