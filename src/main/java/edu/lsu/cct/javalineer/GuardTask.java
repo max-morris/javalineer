@@ -290,7 +290,9 @@ final class GuardTask extends CompletableFuture<Void> {
         GuardTask slot;
         /**
          * The number of bodies running on this thread (nested acquisitions run their bodies inline inside their
-         * caller's). Positive means that whatever runs now runs inside the body of a task that holds guards.
+         * caller's), counting the release of a multi-guard acquisition as part of its body (Guard.runGuarded). Positive
+         * means that whatever runs now runs inside the body of a task that holds guards, or inside a release that
+         * still holds some.
          */
         int bodies;
         /** The guards held by the body running on this thread, or null (see {@link GuardTask#GUARDS_HELD}). */
@@ -345,7 +347,10 @@ final class GuardTask extends CompletableFuture<Void> {
             return CURRENT.get().lent > 0;
         }
 
-        /** Whether this thread is running the body of a guarded task (see {@link GuardTask#free_()}). */
+        /**
+         * Whether this thread is running the body of a guarded task, or the release of a multi-guard acquisition (see
+         * {@link GuardTask#free_()}).
+         */
         static boolean inBody() {
             return CURRENT.get().bodies > 0;
         }

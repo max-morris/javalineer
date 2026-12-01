@@ -15,11 +15,17 @@ import java.util.concurrent.Executor;
  * while the loop runs only joins the waiting tasks. A submission made inside a guarded body also only waits, even with
  * no loop running: the loop starts when the outermost acquisition that ran inline on that thread returns
  * ({@link Pool#drainDeferred}, called by {@link Guard}), after that acquisition has released its guards and run its
- * successors. So no task runs nested in the body that submitted it, with the body's guards held, as on a pool whose
- * workers take tasks from a queue: the release of a nested acquisition hands its successor to the pool to keep it off
- * the enclosing body's guards (GuardTask.free_, releaseAll), and code that completes a future through the pool to keep
- * the future's continuations off a guard (a channel's receive in Guardian) relies on it. A loop thus only ever runs
- * where its thread holds no guard.
+ * successors. The release of a multi-guard acquisition counts as part of its body, since it submits a successor while
+ * its later guards are still held. So no task runs nested in the body that submitted it, with the body's guards held,
+ * as on a pool whose workers take tasks from a queue: the release of a nested acquisition hands its successor to the
+ * pool to keep it off the enclosing body's guards (GuardTask.free_, releaseAll), and code that completes a future
+ * through the pool to keep the future's continuations off a guard (a channel's receive in Guardian) relies on it. A
+ * loop thus never starts while its thread holds a guard.
+ * <p>
+ * Only the pool known to {@link Pool} (chosen by JAVALINEER_POOL or given to setPool) waits like this. A DebugPool
+ * used directly as an executor, or behind a wrapper given to setPool, runs a submission made in a body at once, as no
+ * hook would start its loop. A setPool call made inside a body after a submission in that body leaves that
+ * submission with no hook.
  * <p>
  * <b>Threads.</b> One loop runs at a time. A program with threads of its own may submit from several threads: the
  * waiting list and the loop's flag are kept under this object's monitor (never held while a task runs), and a task
@@ -77,8 +83,9 @@ public class DebugPool implements Executor {
 
     @Override
     public void execute(Runnable command) {
-        // Read before taking the monitor: the thread's own count of bodies.
-        boolean inBody = GuardTask.Trampoline.inBody();
+        // Read before taking the monitor: the thread's own count of bodies. Only the pool drained by the hook defers
+        // (see the class comment).
+        boolean inBody = Pool.isDebugPool(this) && GuardTask.Trampoline.inBody();
         synchronized (this) {
             tasks.add(command);
             // While the loop runs, or inside a guarded body: the task waits (see the class comment).

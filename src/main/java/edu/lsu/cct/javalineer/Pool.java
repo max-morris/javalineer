@@ -172,6 +172,11 @@ public class Pool {
         }
     }
 
+    /** Whether d is the executor, so that {@link #drainDeferred} drains it. */
+    static boolean isDebugPool(DebugPool d) {
+        return debugPool == d;
+    }
+
     /**
      * Runs a task on the pool.
      *
