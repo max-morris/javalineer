@@ -186,10 +186,19 @@ public class Guard implements Comparable<Guard> {
 
         // Set up the ultimate task: it holds every guard when it runs
         guardTasks.get(last).setRun(() -> {
-            // As in GuardTask.run_, the guards held before the body are restored when it ends.
+            // As in GuardTask.run_, the guards held before the body are restored when it ends (HS: written only when
+            // they change; see run_).
             var tr = GuardTask.Trampoline.current();
-            var outerHeld = tr.held;
-            tr.held = gs;
+            GuardSet outerHeld;
+            if (GuardTask.HS) {
+                outerHeld = tr.held();
+                if (tr.held != gs) {
+                    tr.held = gs;
+                }
+            } else {
+                outerHeld = tr.held;
+                tr.held = gs;
+            }
             GuardTask.assertLocked(gs);
 
             // Never throws, so the guards below are always released. Counted as a body, as run_ counts a user
@@ -201,10 +210,21 @@ public class Guard implements Comparable<Guard> {
                 try {
                     Pool.runCapturing(r, done);
                 } finally {
-                    tr.held = outerHeld;
+                    if (!GuardTask.HS) {
+                        tr.held = outerHeld;
+                    } else if (outerHeld != null && tr.held != outerHeld) {
+                        tr.held = outerHeld;
+                    }
+                }
+                if (GuardTask.HS) {
+                    // HS: the release is counted in bodies but holds no set; held() reads the enclosing body's.
+                    tr.releases++;
                 }
                 GuardTask.releaseAll(guardTasks);
             } finally {
+                if (GuardTask.HS) {
+                    tr.releases--;
+                }
                 tr.bodies--;
             }
         });

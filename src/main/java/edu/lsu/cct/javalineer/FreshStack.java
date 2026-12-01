@@ -106,7 +106,7 @@ final class FreshStack {
             // count of bodies and the loop's running successor are as the caller left them. Only the slot may change
             // (a release during the call offers its successor there, for the caller's loop to run next).
             final int bodies = lent.bodies;
-            final GuardSet held = lent.held;
+            final GuardSet held = lent.held();
             final GuardTask running = lent.running;
             try {
                 boolean entered = false;
@@ -135,7 +135,7 @@ final class FreshStack {
                 // The trampoline goes back whatever the assertion finds: if it fired before giveBack, the caller's
                 // trampoline would stay counted as lent, and its own later Pool.join would refuse to wait.
                 try {
-                    assert lent.bodies == bodies && lent.held == held && lent.running == running
+                    assert lent.bodies == bodies && lent.held() == held && lent.running == running
                             : "a call on a fresh stack left Javalineer's guard state changed";
                 } finally {
                     GuardTask.Trampoline.giveBack(lent);

@@ -324,6 +324,8 @@ public class Pool {
                     try {
                         task.run();
                     } finally {
+                        // Round-four HS: an idle pool thread keeps no guard set reachable (GuardTask.Trampoline.idle).
+                        GuardTask.Trampoline.idle();
                         finished.increment();
                     }
                 });
