@@ -78,8 +78,13 @@ public class Guard implements Comparable<Guard> {
      * Runs r while holding this guard.
      *
      * @param r The task.
-     * @return A future which completes when r returns, or completes exceptionally if r throws. It is the task's
-     *         queue node itself (a package-private {@code GuardTask}), so no separate future is allocated.
+     * @return A future which completes when r returns, or completes exceptionally if r throws. When r was queued
+     *         behind another holder of the guard, it is the task's queue node itself (a package-private
+     *         {@code GuardTask}), so no separate future is allocated. When r ran inline in this call (the guard was
+     *         free), it is already complete when the call returns; with inline completion (IC, the default) it is
+     *         then a new future, whose completion was a release-mode write: publish it safely to another thread, or
+     *         that thread is ordered after r only by the properties of release-mode writes. Either way each call
+     *         returns a future of its own, whose identity and class are otherwise unspecified.
      */
     public CompletableFuture<Void> runGuarded(Runnable r) {
         return runGuarded_(self(), r);
@@ -102,20 +107,26 @@ public class Guard implements Comparable<Guard> {
         return s;
     }
 
-    private GuardTask runGuarded_(GuardSet guardsHeld, Runnable r) {
+    private CompletableFuture<Void> runGuarded_(GuardSet guardsHeld, Runnable r) {
         GuardTask gTask = new GuardTask(this, r, guardsHeld);
         assert gTask.isUserTask();
         var prev = next.getAndSet(gTask);
-        if (prev == null) {
+        if (prev == null || !prev.link(gTask)) {
+            // The guard was free, or the predecessor was released before the link: the task runs here, inline.
+            if (GuardTask.IC) {
+                // IC: no other thread can hold the task as a future yet, so it is not completed; the call returns a
+                // future made complete instead (one CAS fewer per inline acquisition). runOwn releases and drains
+                // as run does.
+                Throwable failure = gTask.runOwn();
+                // Under the debug pool, tasks submitted inside the body run now, after the release (see DebugPool).
+                Pool.drainDeferred();
+                return GuardTask.doneNow(failure);
+            }
             gTask.run();
             // Under the debug pool, tasks submitted inside the body run now, after the release (see DebugPool).
             Pool.drainDeferred();
-        } else {
-            if (!prev.link(gTask)) {
-                gTask.run();
-                Pool.drainDeferred();
-            }
         }
+        // A task linked behind a live node is returned and completed by whoever runs it.
         return gTask;
     }
 

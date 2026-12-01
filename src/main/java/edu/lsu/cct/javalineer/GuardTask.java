@@ -13,7 +13,9 @@ import java.util.concurrent.RejectedExecutionException;
  * would otherwise be allocated per operation and kept alive in the queue. The queue machinery reads only r, next,
  * guard, guardsHeld and isDummyTask, never the future's state, so a caller who completes, cancels or obtrudes the
  * returned future changes only what the future reports, as with a separate future. Dummy tasks (the nodes of a
- * multi-guard acquisition) are never completed; the multi-guard path returns a future of its own.
+ * multi-guard acquisition) are never completed; the multi-guard path returns a future of its own. With IC (round
+ * four, {@link #IC}) a user task that runs inline in its issuer's call is not completed either: the call returns a
+ * future made complete instead ({@link #runOwn}).
  * <p>
  * Not public API: the class, its constructors, {@link #run()} and {@link #setRun(Runnable)} are package-private, so
  * code outside this package sees a task only as the {@code CompletableFuture<Void>} that runGuarded returns. It
@@ -65,6 +67,38 @@ final class GuardTask extends CompletableFuture<Void> {
 
     final static Held GUARDS_HELD = new Held();
 
+    /*
+     * Round-four knobs (Guardian proof notes design-guards-perf-round4.md). Each is a static final read once at class
+     * initialization, so the JIT folds away the branch it does not take; each is on by default, and a knob turns its
+     * mechanism off so that it can be measured apart. None changes a step of the queue protocol (the tail's
+     * getAndSet, the link, the release, the hand-off, the drains and their flush points).
+     *
+     *   -Djl.r4.ic=off    IC off: an acquisition whose body runs inline in its issuer's call completes its node by a
+     *                     CAS, as before round four. On: it returns a new future made already complete instead (see
+     *                     runOwn).
+     */
+    static final boolean IC = !knobOff("jl.r4.ic");
+
+    /** Whether the round-four knob {@code name} is set to "off" or "false". */
+    private static boolean knobOff(String name) {
+        String v = System.getProperty(name);
+        return "off".equals(v) || "false".equals(v);
+    }
+
+    /**
+     * IC: the future of an acquisition whose body ran inline in its issuer's call and has ended. No other thread can
+     * hold it yet, so it is made complete before anyone sees it: its constructor writes the result with a
+     * release-mode store, with no CAS. The failure, if any, was reported already. It is allocated after the body ran
+     * and the guards were released: a throwable raised here (out of memory, stack overflow) reaches the caller of
+     * runGuarded, whose body has run (a fault, outside the contract).
+     */
+    static CompletableFuture<Void> doneNow(Throwable failure) {
+        if (failure != null) {
+            return CompletableFuture.failedFuture(failure);
+        }
+        return CompletableFuture.completedFuture(null);
+    }
+
     final Guard guard;
     final GuardSet guardsHeld;
 
@@ -101,6 +135,20 @@ final class GuardTask extends CompletableFuture<Void> {
     }
 
     private void run_() {
+        run_(false);
+    }
+
+    /**
+     * Runs this task's runnable. For a user task: the body, with the held guards and the body count of the thread's
+     * trampoline set around it, and the completion of this task as a future.
+     *
+     * @param own IC: true when this is the issuer's own task, run inline in its runGuarded call before the call
+     *            returns, so that no other thread can hold this task as a future yet. Then the task is not
+     *            completed: the call returns a future made complete ({@link #doneNow}), and the failure, if any, is
+     *            reported and returned.
+     * @return The body's failure when {@code own}, else null.
+     */
+    private Throwable run_(boolean own) {
         // Guard.locked is a diagnostic, kept only when assertions are enabled (see there).
         assert guard.locked.compareAndSet(false, true) : String.format("%s %d %d", this, ThreadID.get(), guardsHeld.size());
         // The guards held by whatever this thread was running: a body this one is nested in, or none. Restored when
@@ -119,6 +167,7 @@ final class GuardTask extends CompletableFuture<Void> {
             // The runnable and the completion (with the dependents it runs) are the body: counted, so that free_
             // knows when it runs inside one (as the separate future's completion was, inside the runnable).
             tr.bodies++;
+            Throwable ownFailure = null;
             try {
                 Throwable failure = null;
                 try {
@@ -127,10 +176,18 @@ final class GuardTask extends CompletableFuture<Void> {
                     failure = t;
                 }
                 // A caller may keep the future (this task) long after it ran; it must not keep r and what r
-                // captured. run_ runs once per task, so r is never read again.
+                // captured. run_ runs once per task, so r is never read again. (IC: an own task is never handed out
+                // as a future, but the queue's tail may keep it until the guard's next acquisition.)
                 r = null;
                 try {
-                    if (failure == null) {
+                    if (own) {
+                        // IC: nobody holds this task as a future, and nobody will (runGuarded_ returns doneNow's
+                        // future instead), so it has no dependents and is not completed.
+                        if (failure != null) {
+                            Pool.reportTaskFailure(failure);
+                            ownFailure = failure;
+                        }
+                    } else if (failure == null) {
                         complete(null);
                     } else {
                         Pool.reportTaskFailure(failure);
@@ -146,7 +203,7 @@ final class GuardTask extends CompletableFuture<Void> {
                 // guards.
                 tr.held = outerHeld;
             }
-            return;
+            return ownFailure;
         }
         try {
             r.run();
@@ -158,12 +215,26 @@ final class GuardTask extends CompletableFuture<Void> {
             // safety net.
             Pool.reportTaskFailure(t);
         }
+        return null;
     }
 
     void run() {
         run_();
         if (isUserTask())
             free_();
+    }
+
+    /**
+     * IC: runs this user task, the issuer's own, inline in its runGuarded call (the guard was free, or its
+     * predecessor was released before the link), then releases it and drains as {@link #run()} does. The task is not
+     * completed as a future: the call returns {@link #doneNow}'s future instead, made complete before anyone sees it.
+     *
+     * @return The body's failure (already reported), or null.
+     */
+    Throwable runOwn() {
+        Throwable failure = run_(true);
+        free_();
+        return failure;
     }
 
     /**
