@@ -1,6 +1,7 @@
 package edu.lsu.cct.javalineer.test;
 
 import edu.lsu.cct.javalineer.Guard;
+import edu.lsu.cct.javalineer.GuardVar;
 import edu.lsu.cct.javalineer.Pool;
 
 import java.lang.ref.WeakReference;
@@ -12,6 +13,10 @@ import java.util.concurrent.TimeUnit;
  * The future returned by a single-guard runGuarded is the task's queue node. Keeping it must not keep alive what
  * its task captured, nor the tasks queued on the guard after it (the node's link to its successor), or a program
  * that keeps one early future would keep the whole later history of the guard's queue.
+ * <p>
+ * Also (the round-four review's retention probe, finding 1): once a pool worker has run a body on a GuardVar and gone
+ * idle, and the program drops every reference to the GuardVar, nothing keeps it (or its value) alive: not the worker's
+ * record of the guards its last body held, nor the guard's queue.
  */
 public class TestTaskRetention {
     static final int LATER = 5;
@@ -29,6 +34,18 @@ public class TestTaskRetention {
         int[] captured = new int[1000];
         ref[0] = new WeakReference<>(captured);
         return g.runGuarded(() -> captured[0]++);
+    }
+
+    /** A GuardVar with a large value, used by one body on a pool worker, then dropped; is it collected? */
+    static WeakReference<Object> usedOnWorker() throws Exception {
+        var gv = new GuardVar<>(new byte[8 << 20]);
+        var ref = new WeakReference<Object>(gv);
+        Pool.run(() -> gv.runGuarded(v -> v.get()[0]++)).get(10, TimeUnit.SECONDS);
+        return ref;
+    }
+
+    static boolean idleWorkerKeepsNothing() throws Exception {
+        return cleared(usedOnWorker());
     }
 
     public static void main(String[] args) throws Exception {
@@ -71,6 +88,9 @@ public class TestTaskRetention {
         }
         if (!first.isDone()) {
             throw new AssertionError("FAILED: first not done");
+        }
+        if (!idleWorkerKeepsNothing()) {
+            throw new AssertionError("FAILED: an idle pool worker keeps the GuardVar of its last body alive");
         }
         System.out.println("TestTaskRetention: ok");
     }
