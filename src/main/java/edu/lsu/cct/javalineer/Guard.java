@@ -130,7 +130,7 @@ public class Guard implements Comparable<Guard> {
         return gTask;
     }
 
-    private void dummyRunGuarded(GuardTask gTask) {
+    void dummyRunGuarded(GuardTask gTask) {
         assert gTask.isDummyTask();
         var prev = next.getAndSet(gTask);
         if (prev == null) {
@@ -160,6 +160,15 @@ public class Guard implements Comparable<Guard> {
         }
     }
 
+    /**
+     * Runs r while holding every guard of gs.
+     *
+     * @return A future which completes when r returns, or completes exceptionally if r throws. When r ran inside this
+     *         call, it is already complete when the call returns; with inline completion (IC, the default) its
+     *         completion was then a release-mode write: publish it safely to another thread, or that thread is
+     *         ordered after r only by the properties of release-mode writes. Each call returns a future of its own,
+     *         whose identity and class are otherwise unspecified.
+     */
     public static CompletableFuture<Void> runGuarded(GuardSet gs, Runnable r) {
         if (gs.size() == 0) {
             var done = new CompletableFuture<Void>();
@@ -167,6 +176,11 @@ public class Guard implements Comparable<Guard> {
             return done;
         } else if (gs.size() == 1) {
             return runGuarded(gs.get(0), r);
+        }
+
+        if (GuardTask.SM) {
+            // Round four SM: one acquisition object (also the future), an array of nodes, no lambdas; and IC.
+            return GuardTask.Multi.acquire(gs, r);
         }
 
         var done = new CompletableFuture<Void>();

@@ -22,8 +22,12 @@ import java.util.concurrent.RejectedExecutionException;
  * cannot name the class, so it cannot cast the future back to a task and run it, or give it a new runnable: a
  * task runs once, and only when the queue hands it its guard (runGuarded_, free_, handOff_). Only the future's
  * own methods are reachable, and those affect only what the future reports (above).
+ * <p>
+ * Not final for the sake of {@link Dummy}, the node of a slim multi-guard acquisition (round four, {@link #SM}), its
+ * only subclass; the queue machinery treats a Dummy exactly as any dummy task, and run_ tells it apart by a class
+ * test.
  */
-final class GuardTask extends CompletableFuture<Void> {
+class GuardTask extends CompletableFuture<Void> {
     /**
      * The link to the successor: null, then the successor or {@link #DONE}, then DONE for good. Every write goes
      * through {@link #NEXT}: the enqueuer's compareAndSet from null to the successor ({@link #link}), the release's
@@ -80,9 +84,13 @@ final class GuardTask extends CompletableFuture<Void> {
      *                     after, as before round four. On: write it only when it changes, and clear it when a pool
      *                     task or a trampoline loop ends outside any body (Trampoline.idle), so that an idle pool
      *                     thread keeps no guard set reachable.
+     *   -Djl.r4.sm=false  SM off: build a multi-guard acquisition as before round four (a list of nodes, one lambda
+     *                     per node, a separate future), without IC. On: one acquisition object, which is also the
+     *                     future, an array of nodes, no lambdas (Multi).
      */
     static final boolean IC = !knobOff("jl.r4.ic");
     static final boolean HS = !knobOff("jl.r4.hs");
+    static final boolean SM = !knobOff("jl.r4.sm");
 
     /** Whether the round-four knob {@code name} is set to "off" or "false". */
     private static boolean knobOff(String name) {
@@ -227,6 +235,17 @@ final class GuardTask extends CompletableFuture<Void> {
             }
             return ownFailure;
         }
+        if (SM && this instanceof Dummy) {
+            // SM: a node of a slim multi-guard acquisition has no runnable; it advances its acquisition. Protocol
+            // code and a captured body (Multi.runBody), so it does not throw; the catch is the same safety net as
+            // below.
+            try {
+                ((Dummy) this).advance();
+            } catch (Throwable t) {
+                Pool.reportTaskFailure(t);
+            }
+            return null;
+        }
         try {
             r.run();
         } catch (Throwable t) {
@@ -329,6 +348,24 @@ final class GuardTask extends CompletableFuture<Void> {
      * The first successor found is then offered to this thread's {@link Trampoline}; any other is handed to the
      * pool.
      */
+    static void releaseAll(GuardTask[] acquisition) {
+        GuardTask kept = null;
+        for (int i = 0; i < acquisition.length; i++) {
+            GuardTask succ = acquisition[i].release();
+            if (succ != null) {
+                if (kept == null) {
+                    kept = succ;
+                } else {
+                    Trampoline.submit(succ);
+                }
+            }
+        }
+        if (kept != null) {
+            Trampoline.offer(kept, acquisition);
+        }
+    }
+
+    /** {@link #releaseAll(GuardTask[])} for the list form of a multi-guard acquisition (SM off). */
     static void releaseAll(List<GuardTask> acquisition) {
         GuardTask kept = null;
         for (int i = 0; i < acquisition.size(); i++) {
@@ -343,6 +380,175 @@ final class GuardTask extends CompletableFuture<Void> {
         }
         if (kept != null) {
             Trampoline.offer(kept, acquisition);
+        }
+    }
+
+    /**
+     * SM: a node of a slim multi-guard acquisition ({@link Multi}). It has no runnable: run_ calls {@link #advance},
+     * which enqueues the acquisition's next node on the next guard (as the per-node lambda of the list form does),
+     * or, at the last guard, runs the body and releases every guard (as the list form's last lambda does). The queue
+     * treats it exactly as a dummy task.
+     */
+    static final class Dummy extends GuardTask {
+        final Multi acq;
+        final int index;
+
+        Dummy(Guard g, Multi acq, int index) {
+            super(g, acq.gs);
+            this.acq = acq;
+            this.index = index;
+        }
+
+        void advance() {
+            Multi m = acq;
+            // Read before the swap or link that leads to the next node, so every read of nodes precedes runBody,
+            // which clears it.
+            GuardTask[] nodes = m.nodes;
+            int nx = index + 1;
+            if (nx < nodes.length) {
+                m.gs.get(nx).dummyRunGuarded(nodes[nx]);
+            } else {
+                m.runBody();
+            }
+        }
+    }
+
+    /**
+     * SM: one multi-guard acquisition, which is also the future that runGuarded returns (as a single-guard task is
+     * its own future). It replaces the list form's list of nodes, one lambda per node and separate future: one
+     * object, one array, and the nodes. The steps are the list form's: every node is allocated before the first swap
+     * publishes any (I12), each node reaching its guard enqueues the next on the next guard, the last runs the body
+     * and releases every guard before running any successor (releaseAll), and the first successor found is offered
+     * to the trampoline.
+     */
+    static final class Multi extends CompletableFuture<Void> {
+        final GuardSet gs;
+        private Runnable r;
+        /** The nodes, one per guard in ascending order; null once released, so a kept future keeps none of them. */
+        private GuardTask[] nodes;
+        /**
+         * IC: the issuer's trampoline, that is, its logical thread (null with IC off). A kept future (the queued
+         * case) keeps it reachable after the issuer has ended. Compared, never dereferenced, by the body: if the
+         * issuer is gone and another thread's trampoline had its address (a runtime that frees by ownership),
+         * inCall, cleared when the issuer's call returned, still sends the body to the ordinary completion.
+         */
+        private final Trampoline issuer;
+        /**
+         * IC: true while the issuer is inside the kick-off of its runGuarded call. Plain: written only by the issuer's
+         * logical thread, and read only by a body running on a thread whose trampoline is the issuer's, so always in
+         * program order (or across a fresh-stack lend, whose hand-over and give-back synchronize). If the kick-off
+         * left by a throwable (a fault), the flag would stay set; nobody holds this future then, since the call
+         * returned none.
+         */
+        private boolean inCall;
+        /**
+         * IC: the body ran inside the issuer's call; the call returns doneNow's future, and this is never completed.
+         * Written by the body under inCall, read by the issuer after the kick-off.
+         */
+        private boolean ranInline;
+        private Throwable inlineFailure;
+
+        private Multi(GuardSet gs, Runnable r, Trampoline issuer) {
+            this.gs = gs;
+            this.r = r;
+            this.issuer = issuer;
+        }
+
+        static CompletableFuture<Void> acquire(GuardSet gs, Runnable r) {
+            int n = gs.size();
+            Multi m = new Multi(gs, r, IC ? Trampoline.current() : null);
+            // Every node is allocated before the first swap publishes any (I12).
+            GuardTask[] nodes = new GuardTask[n];
+            for (int i = 0; i < n; i++) {
+                nodes[i] = new Dummy(gs.get(i), m, i);
+            }
+            m.nodes = nodes;
+            if (IC) {
+                m.inCall = true;
+            }
+            // Kick the whole thing off.
+            gs.get(0).dummyRunGuarded(nodes[0]);
+            if (IC) {
+                m.inCall = false;
+            }
+            // Under the debug pool, tasks submitted inside the body, if it ran here, run now, after the release (see
+            // DebugPool).
+            Pool.drainDeferred();
+            if (IC && m.ranInline) {
+                return doneNow(m.inlineFailure);
+            }
+            return m;
+        }
+
+        /**
+         * Runs the body with every guard held, completes the acquisition (IC: unless it runs inside the issuer's
+         * call), and releases every guard.
+         */
+        void runBody() {
+            // As in run_, the guards held before the body are restored when it ends (HS: written only when they
+            // change).
+            Trampoline tr = Trampoline.current();
+            GuardSet outerHeld;
+            if (HS) {
+                outerHeld = tr.held();
+                if (tr.held != gs) {
+                    tr.held = gs;
+                }
+            } else {
+                outerHeld = tr.held;
+                tr.held = gs;
+            }
+            assertLocked(gs);
+            // Counted as a body, as run_ counts a user task's, so that a single-guard acquisition nested in it defers
+            // its successors (free_). The completion is inside the count. The count stays up over the release too,
+            // which submits a successor while later guards are still held: code that runs there (the debug pool, an
+            // executor that acquires guards) must treat it as a body.
+            tr.bodies++;
+            try {
+                try {
+                    Throwable failure = null;
+                    try {
+                        r.run();
+                    } catch (Throwable t) {
+                        failure = t;
+                    }
+                    r = null;
+                    try {
+                        if (failure != null) {
+                            Pool.reportTaskFailure(failure);
+                        }
+                        if (IC && issuer == tr && inCall) {
+                            // IC: the issuer's own call is still on this stack, so nobody holds this future yet.
+                            ranInline = true;
+                            inlineFailure = failure;
+                        } else if (failure == null) {
+                            complete(null);
+                        } else {
+                            completeExceptionally(failure);
+                        }
+                    } catch (Throwable t) {
+                        Pool.reportTaskFailure(t);
+                    }
+                } finally {
+                    if (!HS) {
+                        tr.held = outerHeld;
+                    } else if (outerHeld != null && tr.held != outerHeld) {
+                        tr.held = outerHeld;
+                    }
+                }
+                GuardTask[] ns = nodes;
+                nodes = null;
+                if (HS) {
+                    // HS: the release is counted in bodies but holds no set; held() reads the enclosing body's.
+                    tr.releases++;
+                }
+                releaseAll(ns);
+            } finally {
+                if (HS) {
+                    tr.releases--;
+                }
+                tr.bodies--;
+            }
         }
     }
 
@@ -495,6 +701,25 @@ final class GuardTask extends CompletableFuture<Void> {
          * own: this thread may have nothing to return to (no loop), or a user task's handoff, which can go on for
          * as long as tasks keep being queued on its guard.
          */
+        static void offer(GuardTask succ, GuardTask[] acquisition) {
+            Trampoline tr = CURRENT.get();
+            if (tr.running != null && tr.slot == null && contains(acquisition, tr.running)) {
+                tr.slot = succ;
+            } else {
+                submit(succ);
+            }
+        }
+
+        private static boolean contains(GuardTask[] acquisition, GuardTask t) {
+            for (int i = 0; i < acquisition.length; i++) {
+                if (acquisition[i] == t) {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        /** {@link #offer(GuardTask, GuardTask[])} for the list form of a multi-guard acquisition (SM off). */
         static void offer(GuardTask succ, List<GuardTask> acquisition) {
             Trampoline tr = CURRENT.get();
             if (tr.running != null && tr.slot == null && contains(acquisition, tr.running)) {
