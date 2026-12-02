@@ -5,6 +5,7 @@ import java.lang.invoke.VarHandle;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * A node of a guard's task queue. A user task (one single-guard {@link Guard#runGuarded(Runnable)}) is also the
@@ -748,24 +749,67 @@ class GuardTask extends CompletableFuture<Void> {
         /** Hands succ to the pool, as a trampoline loop of its own. */
         static void submit(GuardTask succ) {
             try {
-                Pool.run(() -> {
-                    Trampoline tr = CURRENT.get();
-                    if (tr.running == null) {
-                        tr.loop(succ);
-                    } else {
-                        // An executor which runs a submission synchronously can run this inside another loop on the
-                        // same thread (MyPool.runOne called inside a task; not DebugPool, which runs a submission
-                        // synchronously only where no body and no loop of its own is on the thread). Unbounded (no J1
-                        // flush): a flush here would submit synchronously again, one level deeper per flush.
-                        succ.handOff_(Long.MAX_VALUE);
-                    }
-                });
+                Pool.run(() -> start(succ));
             } catch (RejectedExecutionException e) {
-                // The pool was shut down or swapped. Running the successor inline is always safe; when this is
-                // called from releaseAll it only delays the release of the acquisition's remaining guards until the
-                // successor's chain of handoffs ends. Skipping it would strand every task queued on its guard.
-                // Unbounded (no J1 flush): a flush would only meet the same rejection.
+                // The pool was shut down or swapped, or refused the task (a bounded queue). Running the successor
+                // inline is always safe; when this is called from releaseAll it only delays the release of the
+                // acquisition's remaining guards until the successor's chain of handoffs ends. Skipping it would
+                // strand every task queued on its guard.
+                // Unbounded (no J1 flush): the pool has just refused. The loop's own flush doesn't come here (see
+                // trySubmit): a refusal there leaves the successor to the loop.
                 succ.handOff_(Long.MAX_VALUE);
+            }
+        }
+
+        /** The pool task of a submitted successor: runs a trampoline loop from succ. */
+        private static void start(GuardTask succ) {
+            Trampoline tr = CURRENT.get();
+            if (tr.running == null) {
+                tr.loop(succ);
+            } else {
+                // An executor which runs a submission synchronously can run this inside another loop on the
+                // same thread (MyPool.runOne called inside a task; not DebugPool, which runs a submission
+                // synchronously only where no body and no loop of its own is on the thread). Unbounded (no J1
+                // flush): a flush here would submit synchronously again, one level deeper per flush.
+                succ.handOff_(Long.MAX_VALUE);
+            }
+        }
+
+        /**
+         * The submission made by a loop's flush. It holds the successor until someone takes it: the pool task, or the
+         * loop if the pool refuses. Only the taker runs it.
+         */
+        private static final class Flush extends AtomicReference<GuardTask> implements Runnable {
+            Flush(GuardTask succ) {
+                super(succ);
+            }
+
+            @Override
+            public void run() {
+                GuardTask succ = getAndSet(null);
+                if (succ != null) {
+                    start(succ);
+                }
+            }
+        }
+
+        /**
+         * Hands succ to the pool, as {@link #submit} does, but leaves it to the caller if the pool refuses.
+         * <p>
+         * The task's own exceptions never reach the catch (Pool.run captures them). An executor that runs queued tasks
+         * on the submitting thread can let another task's RejectedExecutionException out after it accepted this one;
+         * taking succ back keeps it from running twice. Such an executor is still outside what Javalineer supports:
+         * Pool.join's accounting counts that submission as finished twice.
+         *
+         * @return Whether the pool took succ; if not, the caller alone must run it.
+         */
+        private static boolean trySubmit(GuardTask succ) {
+            Flush flush = new Flush(succ);
+            try {
+                Pool.run(flush);
+                return true;
+            } catch (RejectedExecutionException e) {
+                return flush.getAndSet(null) == null;
             }
         }
 
@@ -775,7 +819,10 @@ class GuardTask extends CompletableFuture<Void> {
          * therefore always runs) and at most B successors after it. Once the budget is spent, a successor still
          * pending, found by a handoff ({@link #handOff_(long)}) or left in the slot, is handed back to the pool and the
          * loop returns. So every drain runs its own item plus at most B successors, here as in the top-level drain of
-         * {@link #free_()}.
+         * {@link #free_()}. If the pool refuses the successor left in the slot, the loop runs on with it as the next
+         * item, at the same stack depth, with a fresh budget, and tries the pool again when that is spent. A successor
+         * found by a handoff and refused still runs inline, without a bound (see {@link #submit}); the slot is then
+         * empty and the loop returns.
          */
         private void loop(GuardTask succ) {
             // B + 1: the loop's own item, then at most B successors.
@@ -789,8 +836,12 @@ class GuardTask extends CompletableFuture<Void> {
                     if (succ != null && left <= 0 && (left = Pool.flushGate()) == 0) {
                         // J1 flush point (loop): the budget is spent and the slot holds the next successor.
                         slot = null;
-                        submit(succ);
-                        succ = null;
+                        if (trySubmit(succ)) {
+                            succ = null;
+                        } else {
+                            // succ is the next item, the first of the new budget.
+                            left = Pool.loopBudget();
+                        }
                     }
                 }
             } finally {

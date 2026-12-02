@@ -458,11 +458,13 @@ public class Pool {
      * even while a guard stays hot forever. That is the premise of the never-ending progress theorem; with B = 0
      * (off) a drain runs as long as its queue stays nonempty, which is the behavior before J1. The bound starts at
      * the system property JAVALINEER_DRAIN_BOUND (a number, or "off"), else {@link #DEFAULT_DRAIN_BOUND}. A change
-     * applies to drains that start after it.
+     * applies to drains that start after it, and to a trampoline loop that gets a new budget because the pool refused
+     * the successor that it handed back; such a loop runs on and tries again when that budget is spent.
      * <p>
      * Scope of the progress guarantee: on the fixed pool (the default), a FIFO executor with one queue that every
      * worker takes from, it holds because of bounded drains, which must then stay on for the whole run (a program
-     * that relies on it must not call setDrainBound(0) midway). On the dynamic pool it holds whatever the bound,
+     * that relies on it must not call setDrainBound(0) midway). It assumes a pool that never refuses a submission (the
+     * default pools never do while they run). On the dynamic pool it holds whatever the bound,
      * because every task gets a thread of its own; with the drain gate on (JAVALINEER_DRAIN_FLUSH waiting or busy,
      * busy the default), the bound has no effect there at all: the dynamic pool's SynchronousQueue always reads
      * empty, so a drain whose budget is spent runs on and never flushes. The fork-join pool is excluded: a flushed drain lands on the
@@ -490,8 +492,8 @@ public class Pool {
     }
 
     /**
-     * The budget of task runs for a trampoline loop that starts now, which counts its own first item: B + 1, or
-     * Long.MAX_VALUE when bounded drains are off.
+     * The budget of task runs for a trampoline loop that starts now, or that runs on because the pool refused its
+     * next item, which counts that first item: B + 1, or Long.MAX_VALUE when bounded drains are off.
      */
     static long loopBudget() {
         int b = drainBound;
