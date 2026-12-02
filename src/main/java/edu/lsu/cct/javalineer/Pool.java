@@ -151,12 +151,12 @@ public class Pool {
     }
 
     /**
-     * The executor when it is a {@link DebugPool}, else null. A plain field: setPool is for use when nothing runs, and
-     * a thread started after it sees the write. Written only by {@link #setDebugPool}, which invalidates
+     * The executor when it is a {@link DebugPool}, else null. Written only by {@link #setDebugPool}, which invalidates
      * {@link #NO_DEBUG_POOL} before it writes a DebugPool here: whenever the field is non-null, no thread observes
-     * NO_DEBUG_POOL as valid.
+     * NO_DEBUG_POOL as valid. A volatile field, read only by DebugPool.execute (through isDebugPool) and by the hook
+     * once NO_DEBUG_POOL is invalid, never on the inline path of the other pools.
      */
-    private static DebugPool debugPool;
+    private static volatile DebugPool debugPool;
 
     /**
      * Valid until a DebugPool first becomes the executor (at class initialization or through setPool), invalid ever
@@ -164,6 +164,8 @@ public class Pool {
      * under the other pools the inline path of an acquisition reads no field and takes no branch for the hook (a read of
      * debugPool there, one load and a branch per inline acquisition, cost 0.35 to 1.1 ns on the uncontended benchmark).
      * Interpreted and C1 code still runs the method handle, a few calls per acquisition, until C2 compiles the caller.
+     * A JVM with no C2 (-XX:TieredStopAtLevel=1, -Xint) pays that on every inline acquisition. Building the handle adds
+     * about 28 loaded classes to Pool's initialization.
      * <p>
      * Invalidation discards the compiled code that relied on it (SwitchPoint.invalidateAll: once that returns, no thread
      * observes it as valid). So a DebugPool installed by setPool after startup is drained as one chosen at startup is,
@@ -221,7 +223,11 @@ public class Pool {
         }
     }
 
-    /** The work of {@link #drainDeferred} once a DebugPool has been the executor. */
+    /**
+     * The work of {@link #drainDeferred} once a DebugPool has been the executor.
+     * Called only through DRAIN_HOOK, which finds it by name (drainHook): keep the name and the signature () -> void in
+     * step with that lookup.
+     */
     private static void drainDeferredSlow() {
         DebugPool d = debugPool;
         if (d != null) {
