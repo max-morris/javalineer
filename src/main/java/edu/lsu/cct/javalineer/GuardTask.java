@@ -382,9 +382,10 @@ final class GuardTask extends CompletableFuture<Void> {
             try {
                 Pool.run(() -> start(succ));
             } catch (RejectedExecutionException e) {
-                // The pool was shut down or swapped. Running the successor inline is always safe; when this is
-                // called from releaseAll it only delays the release of the acquisition's remaining guards until the
-                // successor's chain of handoffs ends. Skipping it would strand every task queued on its guard.
+                // The pool was shut down or swapped, or refused the task (a bounded queue). Running the successor
+                // inline is always safe; when this is called from releaseAll it only delays the release of the
+                // acquisition's remaining guards until the successor's chain of handoffs ends. Skipping it would
+                // strand every task queued on its guard.
                 // Unbounded (no J1 flush): the pool has just refused. The loop's own flush doesn't come here (see
                 // trySubmit): a refusal there leaves the successor to the loop.
                 succ.handOff_(Long.MAX_VALUE);
@@ -427,7 +428,8 @@ final class GuardTask extends CompletableFuture<Void> {
          * <p>
          * The task's own exceptions never reach the catch (Pool.run captures them). An executor that runs queued tasks
          * on the submitting thread can let another task's RejectedExecutionException out after it accepted this one;
-         * taking succ back keeps it from running twice.
+         * taking succ back keeps it from running twice. Such an executor is still outside what Javalineer supports:
+         * Pool.join's accounting counts that submission as finished twice.
          *
          * @return Whether the pool took succ; if not, the caller alone must run it.
          */
@@ -448,7 +450,9 @@ final class GuardTask extends CompletableFuture<Void> {
          * pending, found by a handoff ({@link #handOff_(long)}) or left in the slot, is handed back to the pool and the
          * loop returns. So every drain runs its own item plus at most B successors, here as in the top-level drain of
          * {@link #free_()}. If the pool refuses the successor left in the slot, the loop runs on with it as the next
-         * item, at the same stack depth, with a fresh budget, and tries the pool again when that is spent.
+         * item, at the same stack depth, with a fresh budget, and tries the pool again when that is spent. A successor
+         * found by a handoff and refused still runs inline, without a bound (see {@link #submit}); the slot is then
+         * empty and the loop returns.
          */
         private void loop(GuardTask succ) {
             // B + 1: the loop's own item, then at most B successors.

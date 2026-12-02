@@ -8,6 +8,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -67,14 +68,18 @@ public class TestLoopFlushRejected {
 
         void item(int i) {
             overlap |= inside.incrementAndGet() != 1;
-            outOfOrder |= i != ran.get() + 1;
-            runs[i]++;
-            long d = stackDepth();
-            minDepth = Math.min(minDepth, d);
-            maxDepth = Math.max(maxDepth, d);
-            hook.accept(i);
-            ran.incrementAndGet();
-            inside.decrementAndGet();
+            try {
+                outOfOrder |= i != ran.get() + 1;
+                runs[i]++;
+                long d = stackDepth();
+                minDepth = Math.min(minDepth, d);
+                maxDepth = Math.max(maxDepth, d);
+                hook.accept(i);
+                ran.incrementAndGet();
+            } finally {
+                // In a finally: an item cut short (a stack overflow) must not make every later one report an overlap.
+                inside.decrementAndGet();
+            }
         }
 
         /** Runs the chain on pool with drain bound bound, and checks the items. */
@@ -255,6 +260,38 @@ public class TestLoopFlushRejected {
         c.run(pool, real, 2);
     }
 
+    /** As notARefusal, but another worker runs the accepted successor to its end before execute throws. */
+    static void takenBeforeTheThrow() throws Exception {
+        var c = new Chain("taken before the throw", 20);
+        var real = Executors.newFixedThreadPool(2);
+        var count = new AtomicInteger();
+        Executor pool = r -> {
+            if (count.getAndIncrement() == 1) {
+                var ended = new CountDownLatch(1);
+                real.execute(() -> { try { r.run(); } finally { ended.countDown(); } });
+                try { ended.await(); } catch (InterruptedException e) { throw new Error(e); }
+                throw new RejectedExecutionException("thrown after another thread ran it");
+            }
+            real.execute(r);
+        };
+        c.run(pool, real, 2);
+    }
+
+    /** The executor runs the loop's first flush on the submitting thread, and then execute throws. */
+    static void ranThenThrew() throws Exception {
+        var c = new Chain("ran, then threw", 20);
+        var real = Executors.newFixedThreadPool(1);
+        var count = new AtomicInteger();
+        Executor pool = r -> {
+            if (count.getAndIncrement() == 1) {
+                r.run();
+                throw new RejectedExecutionException("thrown after running");
+            }
+            real.execute(r);
+        };
+        c.run(pool, real, 2);
+    }
+
     public static void main(String[] args) throws Exception {
         Test.requireAssert();
 
@@ -272,6 +309,8 @@ public class TestLoopFlushRejected {
         refuseAll(1, 50_000);
         // Last: a successor that runs twice breaks its guards.
         notARefusal();
+        takenBeforeTheThrow();
+        ranThenThrew();
 
         System.out.println("TestLoopFlushRejected: " + (failures == 0 ? "passed" : failures + " failures"));
         System.exit(failures == 0 ? 0 : 1);
