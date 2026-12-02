@@ -331,8 +331,8 @@ public class Pool {
                         task.run();
                     } finally {
                         // Round-four HS: an idle pool thread keeps no guard set reachable (GuardTask.Trampoline.idle).
-                        GuardTask.Trampoline.idle();
                         finished.increment();
+                        GuardTask.Trampoline.idle();
                     }
                 });
             } catch (RejectedExecutionException e) {
@@ -381,6 +381,10 @@ public class Pool {
             throw new IllegalStateException("Pool.join would wait on a fresh stack (Guard.callOnFreshStack), whose "
                                             + "caller holds its thread meanwhile: a call on a fresh stack must never "
                                             + "wait");
+        }
+        if (!fut.isDone()) {
+            // Round-four HS: a thread about to wait keeps no guard set reachable meanwhile (outside a body).
+            GuardTask.Trampoline.idle();
         }
         if (deadlockCheck && !fut.isDone()) {
             awaitDoneOrIdle(fut);

@@ -17,6 +17,8 @@ import java.util.concurrent.TimeUnit;
  * Also (the round-four review's retention probe, finding 1): once a pool worker has run a body on a GuardVar and gone
  * idle, and the program drops every reference to the GuardVar, nothing keeps it (or its value) alive: not the worker's
  * record of the guards its last body held, nor the guard's queue.
+ * <p>
+ * Also: a kept multi-guard future keeps no guard of its set alive once it has completed.
  */
 public class TestTaskRetention {
     static final int LATER = 5;
@@ -46,6 +48,39 @@ public class TestTaskRetention {
 
     static boolean idleWorkerKeepsNothing() throws Exception {
         return cleared(usedOnWorker());
+    }
+
+    /** Kept until the end of main. */
+    static CompletableFuture<Void> keptMulti;
+
+    /**
+     * A multi-guard acquisition queued behind a holder of one of its guards, whose future is kept after it completed,
+     * while the guards are dropped; is the GuardVar among them collected?
+     */
+    static WeakReference<Object> usedByKeptMulti() throws Exception {
+        var gv = new GuardVar<>(new byte[8 << 20]);
+        var other = new Guard();
+        var holding = new CountDownLatch(1);
+        var go = new CountDownLatch(1);
+        var holder = Pool.run(() -> gv.runGuarded(v -> {
+            holding.countDown();
+            try {
+                go.await();
+            } catch (InterruptedException e) {
+                throw new RuntimeException(e);
+            }
+        }));
+        if (!holding.await(10, TimeUnit.SECONDS)) {
+            throw new AssertionError("FAILED: the holder never started");
+        }
+        keptMulti = Guard.runGuarded(() -> { }, gv, other);
+        if (keptMulti.isDone()) {
+            throw new AssertionError("FAILED: the multi-guard acquisition was not queued");
+        }
+        go.countDown();
+        holder.get(10, TimeUnit.SECONDS);
+        keptMulti.get(10, TimeUnit.SECONDS);
+        return new WeakReference<>(gv);
     }
 
     public static void main(String[] args) throws Exception {
@@ -91,6 +126,9 @@ public class TestTaskRetention {
         }
         if (!idleWorkerKeepsNothing()) {
             throw new AssertionError("FAILED: an idle pool worker keeps the GuardVar of its last body alive");
+        }
+        if (!cleared(usedByKeptMulti())) {
+            throw new AssertionError("FAILED: a kept multi-guard future keeps its guards alive");
         }
         System.out.println("TestTaskRetention: ok");
     }

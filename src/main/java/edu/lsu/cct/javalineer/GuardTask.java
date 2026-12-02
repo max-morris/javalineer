@@ -13,7 +13,7 @@ import java.util.concurrent.RejectedExecutionException;
  * would otherwise be allocated per operation and kept alive in the queue. The queue machinery reads only r, next,
  * guard, guardsHeld and isDummyTask, never the future's state, so a caller who completes, cancels or obtrudes the
  * returned future changes only what the future reports, as with a separate future. Dummy tasks (the nodes of a
- * multi-guard acquisition) are never completed; the multi-guard path returns a future of its own. With IC (round
+ * multi-guard acquisition) are never completed; the multi-guard list form returns a future of its own, and with SM the block is the future. With IC (round
  * four, {@link #IC}) a user task that runs inline in its issuer's call is not completed either: the call returns a
  * future made complete instead ({@link #runOwn}).
  * <p>
@@ -64,9 +64,6 @@ class GuardTask extends CompletableFuture<Void> {
             return Trampoline.current().held();
         }
 
-        void set(GuardSet gs) {
-            Trampoline.current().held = gs;
-        }
     }
 
     final static Held GUARDS_HELD = new Held();
@@ -83,7 +80,10 @@ class GuardTask extends CompletableFuture<Void> {
      *   -Djl.r4.hs=false  HS off: write the thread's held set into its trampoline before every body and restore it
      *                     after, as before round four. On: write it only when it changes, and clear it when a pool
      *                     task or a trampoline loop ends outside any body (Trampoline.idle), so that an idle pool
-     *                     thread keeps no guard set reachable.
+     *                     thread keeps no guard set reachable. A thread keeps its last set until its next body, the end of
+     *                     its pool task or trampoline loop, or its next wait in Pool.join outside a body: so a
+     *                     thread outside the pool that does none of these, and a pool task that blocks or goes on
+     *                     after its last body, keep one set meanwhile.
      *   -Djl.r4.sm=false  SM off: build a multi-guard acquisition as before round four (a list of nodes, one lambda
      *                     per node, a separate future), without IC. On: one acquisition object, which is also the
      *                     future, an array of nodes, no lambdas (Multi).
@@ -92,7 +92,7 @@ class GuardTask extends CompletableFuture<Void> {
     static final boolean HS = !knobOff("jl.r4.hs");
     static final boolean SM = !knobOff("jl.r4.sm");
 
-    /** Whether the round-four knob {@code name} is set to "off" or "false". */
+    /** Whether the round-four knob {@code name} is set to "off" or "false"; any other value leaves it on. */
     private static boolean knobOff(String name) {
         String v = System.getProperty(name);
         return "off".equals(v) || "false".equals(v);
@@ -167,23 +167,10 @@ class GuardTask extends CompletableFuture<Void> {
         // The guards held by whatever this thread was running: a body this one is nested in, or none. Restored when
         // the body ends, so that an enclosing body goes on seeing its own guards, and a thread that runs no body sees
         // none.
-        GuardSet outerHeld = null;
         if (isUserTask()) {
             // One thread-local lookup for the held guards and the body count.
             Trampoline tr = Trampoline.current();
-            if (HS) {
-                // HS: write the held set only when it changes. Outside a body the field may keep a stale set, which
-                // held() ignores; a thread that runs tasks of one guard, or of one multi-guard set, writes no
-                // reference into its long-lived trampoline at all, so it pays no GC write barrier (G1's
-                // post-barrier, ParallelGC's card mark) per task.
-                outerHeld = tr.held();
-                if (tr.held != guardsHeld) {
-                    tr.held = guardsHeld;
-                }
-            } else {
-                outerHeld = tr.held;
-                tr.held = guardsHeld;
-            }
+            GuardSet outerHeld = tr.enterHeld(guardsHeld);
             assertLocked(guardsHeld);
             // The task is its own future (as Pool.runCapturing does for a separate one): completed normally if r
             // returns, exceptionally (after reporting to the failure handler) if r throws. Either way nothing
@@ -225,16 +212,16 @@ class GuardTask extends CompletableFuture<Void> {
                 tr.bodies--;
                 // After the completion, so that the future's dependents, which run inside it, still see the body's
                 // guards.
-                if (!HS) {
-                    tr.held = outerHeld;
-                } else if (outerHeld != null && tr.held != outerHeld) {
-                    // HS: a nested body gives the enclosing body its guards back. Where there is none, the field is
-                    // left as it is: stale, and ignored by held().
-                    tr.held = outerHeld;
-                }
+                tr.exitHeld(outerHeld);
             }
             return ownFailure;
         }
+        runDummy_();
+        return null;
+    }
+
+    /** Runs a dummy task: a node of a multi-guard acquisition. Out of run_, to keep the user task's path small. */
+    private void runDummy_() {
         if (SM && this instanceof Dummy) {
             // SM: a node of a slim multi-guard acquisition has no runnable; it advances its acquisition. Protocol
             // code and a captured body (Multi.runBody), so it does not throw; the catch is the same safety net as
@@ -244,7 +231,7 @@ class GuardTask extends CompletableFuture<Void> {
             } catch (Throwable t) {
                 Pool.reportTaskFailure(t);
             }
-            return null;
+            return;
         }
         try {
             r.run();
@@ -256,7 +243,6 @@ class GuardTask extends CompletableFuture<Void> {
             // safety net.
             Pool.reportTaskFailure(t);
         }
-        return null;
     }
 
     void run() {
@@ -406,7 +392,7 @@ class GuardTask extends CompletableFuture<Void> {
             GuardTask[] nodes = m.nodes;
             int nx = index + 1;
             if (nx < nodes.length) {
-                m.gs.get(nx).dummyRunGuarded(nodes[nx]);
+                nodes[nx].guard.dummyRunGuarded(nodes[nx]);
             } else {
                 m.runBody();
             }
@@ -422,7 +408,7 @@ class GuardTask extends CompletableFuture<Void> {
      * to the trampoline.
      */
     static final class Multi extends CompletableFuture<Void> {
-        final GuardSet gs;
+        private GuardSet gs;
         private Runnable r;
         /** The nodes, one per guard in ascending order; null once released, so a kept future keeps none of them. */
         private GuardTask[] nodes;
@@ -432,7 +418,7 @@ class GuardTask extends CompletableFuture<Void> {
          * issuer is gone and another thread's trampoline had its address (a runtime that frees by ownership),
          * inCall, cleared when the issuer's call returned, still sends the body to the ordinary completion.
          */
-        private final Trampoline issuer;
+        private Trampoline issuer;
         /**
          * IC: true while the issuer is inside the kick-off of its runGuarded call. Plain: written only by the issuer's
          * logical thread, and read only by a body running on a thread whose trampoline is the issuer's, so always in
@@ -488,16 +474,8 @@ class GuardTask extends CompletableFuture<Void> {
             // As in run_, the guards held before the body are restored when it ends (HS: written only when they
             // change).
             Trampoline tr = Trampoline.current();
-            GuardSet outerHeld;
-            if (HS) {
-                outerHeld = tr.held();
-                if (tr.held != gs) {
-                    tr.held = gs;
-                }
-            } else {
-                outerHeld = tr.held;
-                tr.held = gs;
-            }
+            GuardSet gs = this.gs;
+            GuardSet outerHeld = tr.enterHeld(gs);
             assertLocked(gs);
             // Counted as a body, as run_ counts a user task's, so that a single-guard acquisition nested in it defers
             // its successors (free_). The completion is inside the count. The count stays up over the release too,
@@ -530,23 +508,25 @@ class GuardTask extends CompletableFuture<Void> {
                         Pool.reportTaskFailure(t);
                     }
                 } finally {
-                    if (!HS) {
-                        tr.held = outerHeld;
-                    } else if (outerHeld != null && tr.held != outerHeld) {
-                        tr.held = outerHeld;
-                    }
+                    tr.exitHeld(outerHeld);
                 }
                 GuardTask[] ns = nodes;
                 nodes = null;
+                // A kept future keeps neither its guards nor its issuer's trampoline.
+                this.gs = null;
+                issuer = null;
+                // HS: the release is counted in bodies but holds no set; held() reads the enclosing body's.
                 if (HS) {
-                    // HS: the release is counted in bodies but holds no set; held() reads the enclosing body's.
                     tr.releases++;
                 }
-                releaseAll(ns);
-            } finally {
-                if (HS) {
-                    tr.releases--;
+                try {
+                    releaseAll(ns);
+                } finally {
+                    if (HS) {
+                        tr.releases--;
+                    }
                 }
+            } finally {
                 tr.bodies--;
             }
         }
@@ -635,10 +615,37 @@ class GuardTask extends CompletableFuture<Void> {
         }
 
         /**
+         * Makes gs the held set for a body about to start on this thread. HS: writes the field only when it changes;
+         * outside a body it may keep a stale set, which held() ignores, so a thread that runs tasks of one guard, or of
+         * one multi-guard set, writes no reference into its long-lived trampoline and pays no GC write barrier per task.
+         *
+         * @return The set to give back to {@link #exitHeld} when the body ends: the enclosing body's, or null.
+         */
+        GuardSet enterHeld(GuardSet gs) {
+            GuardSet outer = held();
+            if (!HS || held != gs) {
+                held = gs;
+            }
+            return outer;
+        }
+
+        /**
+         * Ends {@link #enterHeld}. HS: a nested body gives the enclosing body its guards back; where there is none
+         * the field is left as it is, stale, and ignored by held().
+         */
+        void exitHeld(GuardSet outer) {
+            if (!HS || (outer != null && held != outer)) {
+                held = outer;
+            }
+        }
+
+        /**
          * HS: forgets the held set if no body runs on this trampoline, so that a thread leaving guarded work (a pool
          * task or a trampoline loop ending) keeps no guard set, and no {@code GuardVar}'s value, reachable while it
          * idles. A null store, needing no G1 post-barrier, once per pool task or loop and not per guarded task. A
-         * thread outside any pool keeps its last set until its next body.
+         * thread keeps its last set until its next body, the end of its pool task or trampoline loop, or its next
+         * wait in {@code Pool.join} outside a body: so a thread outside the pool that does none of these, and a pool
+         * task that blocks or goes on after its last body, keep one set meanwhile.
          */
         void clearIdleHeld() {
             if (HS && bodies == 0 && held != null) {
@@ -789,8 +796,6 @@ class GuardTask extends CompletableFuture<Void> {
             } finally {
                 running = null;
                 slot = null;
-                // HS: the loop's thread goes back to the pool, where it may idle for a long time.
-                clearIdleHeld();
             }
         }
     }

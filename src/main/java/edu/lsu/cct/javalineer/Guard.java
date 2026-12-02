@@ -81,9 +81,11 @@ public class Guard implements Comparable<Guard> {
      * @return A future which completes when r returns, or completes exceptionally if r throws. When r was queued
      *         behind another holder of the guard, it is the task's queue node itself (a package-private
      *         {@code GuardTask}), so no separate future is allocated. When r ran inline in this call (the guard was
-     *         free), it is already complete when the call returns; with inline completion (IC, the default) it is
-     *         then a new future, whose completion was a release-mode write: publish it safely to another thread, or
-     *         that thread is ordered after r only by the properties of release-mode writes. Either way each call
+     *         free, or its last holder was released before the link), it is already complete when the call returns; with inline completion (IC, the default) it is
+     *         then a new future, whose result was written by a release-mode store, not by a volatile write: hand it to
+     *         another thread only by a safe publication (a volatile or final field, a lock, a concurrent collection,
+     *         a task submission). A thread that reads it through a data race may see it incomplete, and is ordered
+     *         after r only if it sees it complete. Either way each call
      *         returns a future of its own, whose identity and class are otherwise unspecified.
      */
     public CompletableFuture<Void> runGuarded(Runnable r) {
@@ -165,8 +167,10 @@ public class Guard implements Comparable<Guard> {
      *
      * @return A future which completes when r returns, or completes exceptionally if r throws. When r ran inside this
      *         call, it is already complete when the call returns; with inline completion (IC, the default) its
-     *         completion was then a release-mode write: publish it safely to another thread, or that thread is
-     *         ordered after r only by the properties of release-mode writes. Each call returns a future of its own,
+     *         result was then written by a release-mode store, not by a volatile write: hand it to another thread
+     *         only by a safe publication (a volatile or final field, a lock, a concurrent collection, a task
+     *         submission). A thread that reads it through a data race may see it incomplete, and is ordered after r
+     *         only if it sees it complete. Each call returns a future of its own,
      *         whose identity and class are otherwise unspecified.
      */
     public static CompletableFuture<Void> runGuarded(GuardSet gs, Runnable r) {
@@ -203,16 +207,7 @@ public class Guard implements Comparable<Guard> {
             // As in GuardTask.run_, the guards held before the body are restored when it ends (HS: written only when
             // they change; see run_).
             var tr = GuardTask.Trampoline.current();
-            GuardSet outerHeld;
-            if (GuardTask.HS) {
-                outerHeld = tr.held();
-                if (tr.held != gs) {
-                    tr.held = gs;
-                }
-            } else {
-                outerHeld = tr.held;
-                tr.held = gs;
-            }
+            GuardSet outerHeld = tr.enterHeld(gs);
             GuardTask.assertLocked(gs);
 
             // Never throws, so the guards below are always released. Counted as a body, as run_ counts a user
@@ -224,21 +219,20 @@ public class Guard implements Comparable<Guard> {
                 try {
                     Pool.runCapturing(r, done);
                 } finally {
-                    if (!GuardTask.HS) {
-                        tr.held = outerHeld;
-                    } else if (outerHeld != null && tr.held != outerHeld) {
-                        tr.held = outerHeld;
-                    }
+                    tr.exitHeld(outerHeld);
                 }
+                // HS: the release is counted in bodies but holds no set; held() reads the enclosing body's.
                 if (GuardTask.HS) {
-                    // HS: the release is counted in bodies but holds no set; held() reads the enclosing body's.
                     tr.releases++;
                 }
-                GuardTask.releaseAll(guardTasks);
-            } finally {
-                if (GuardTask.HS) {
-                    tr.releases--;
+                try {
+                    GuardTask.releaseAll(guardTasks);
+                } finally {
+                    if (GuardTask.HS) {
+                        tr.releases--;
+                    }
                 }
+            } finally {
                 tr.bodies--;
             }
         });
