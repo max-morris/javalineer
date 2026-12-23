@@ -32,6 +32,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReferenceArray;
 import java.util.function.Consumer;
 
 /**
@@ -50,7 +51,9 @@ import java.util.function.Consumer;
  * <li>8, calls of n chunks over edge values;</li>
  * <li>9, partIndex over all edge values, against BigInteger;</li>
  * <li>10, calls over two lists of different sizes, one read and one written, and over one list named twice for
- * reading.</li>
+ * reading;</li>
+ * <li>11, calls of n chunks on a list that grows or shrinks before the parts run: they split the size that the list had
+ * at the call.</li>
  * </ul>
  */
 public class TestPartitionedWrap {
@@ -249,11 +252,11 @@ public class TestPartitionedWrap {
 
     // region What a view reaches
 
-    /** A list of any size without storage: cell k reads k, and a write is only checked. */
+    /** A list of any size without storage: cell k reads k, and a write is only checked. Case 11 changes the size. */
     static final class Cells extends AbstractList<Integer> {
         // One for all, since filling in the stack trace would be most of the test's time
         static final IndexOutOfBoundsException NO_CELL = new IndexOutOfBoundsException("no such cell");
-        final int size;
+        int size;
 
         Cells(int size) {
             this.size = size;
@@ -923,6 +926,78 @@ public class TestPartitionedWrap {
         }
     }
 
+    static void resizedLists() throws Exception {
+        int[] sizes = {0, 1, 4, 8, 9, 20};
+        for (int before : sizes) {
+            for (int after : sizes) {
+                for (int nChunks : new int[] {1, 2, 3, 8}) {
+                    // The list has room for the ghosts at the call
+                    for (int g = 0; g <= 2 && 2 * g <= before; g++) {
+                        for (var kind : KINDS) {
+                            resizedCall(0, kind, before, after, nChunks, g);
+                            resizedCall(1, kind, before, after, nChunks, g);
+                        }
+                        resizedCall(2, PartIntentKind.ReadOnly, before, after, nChunks, g);
+                        resizedCall(3, PartIntentKind.WriteOnly, before, after, nChunks, g);
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * A call of nChunks parts on a list whose size changes before the parts run. The test holds the list's guard while
+     * it makes the call and changes the size, so the call is not admitted before. (Another call that holds the list
+     * would not do for this: an empty range conflicts with nothing.) Forms: 0 and 1, runPartitioned and
+     * runPartitionedFut on one list; 2, reducePartitioned; 3, runPartitioned that reads a list of a constant size and
+     * writes the resized one.
+     */
+    static void resizedCall(int form, PartIntentKind kind, int before, int after, int nChunks, int g) throws Exception {
+        var what = name("form", form, kind, "size", before, "then", after, "chunks", nChunks, "ghosts", g);
+        var data = new Cells(before);
+        var x = new PartitionableList<>(data);
+        var constant = new PartitionableList<>(new Cells(9));
+        // The cells that the list has when the parts run
+        var cells = java.util.stream.IntStream.range(0, after).toArray();
+        var at = chunkStarts(nChunks, before, g);
+        var written = new AtomicReferenceArray<BitSet>(nChunks);
+        var ran = new AtomicInteger();
+        Consumer<PartListView<Integer>> body = v -> {
+            ran.incrementAndGet();
+            written.set(v.partitionNum(), checkChunk(v, before, cells, g, at, what));
+        };
+        var letGo = TestPartitionedRelease.holdGuard(x);
+        CompletableFuture<?> call;
+        if (form == 2) {
+            call = x.reducePartitioned(nChunks, g, v -> {
+                try {
+                    // Not the last reduction, over the parts' results
+                    if (VIEW_LIST.get(v) == data) {
+                        body.accept(v);
+                    }
+                } catch (IllegalAccessException e) {
+                    throw new AssertionError(e);
+                }
+                return CompletableFuture.completedFuture(0);
+            });
+        } else if (form == 3) {
+            call = PartitionableList.runPartitioned(nChunks, g, constant.read(), x.write(), (u, v) -> body.accept(v));
+        } else {
+            call = call(form == 1, kind, nChunks, g, x, body);
+        }
+        check(ran.get() == 0, what, "a part ran before the size changed");
+        data.size = after;
+        letGo.countDown();
+        await(call);
+        check(ran.get() == nChunks, what, ran.get(), "parts ran");
+        var all = new BitSet();
+        for (int p = 0; p < nChunks; p++) {
+            check(!all.intersects(written.get(p)), what, "two parts write one cell");
+            all.or(written.get(p));
+        }
+        released(what, x, constant);
+    }
+
     interface Case {
         void run() throws Exception;
     }
@@ -933,7 +1008,7 @@ public class TestPartitionedWrap {
             TestPartitionedWrap::ghostRace, TestPartitionedWrap::invertedRace, TestPartitionedWrap::emptyPartRace,
             TestPartitionedWrap::accountantEdges, TestPartitionedWrap::onePartEdges, TestPartitionedWrap::twoPartEdges,
             TestPartitionedWrap::chunkEdges, TestPartitionedWrap::partIndexEdges,
-            TestPartitionedWrap::twoListEdges};
+            TestPartitionedWrap::twoListEdges, TestPartitionedWrap::resizedLists};
         long failed = 0, total = 0;
         for (int k = 0; k < cases.length; k++) {
             if (args.length > 0 && Integer.parseInt(args[0]) != k) {
