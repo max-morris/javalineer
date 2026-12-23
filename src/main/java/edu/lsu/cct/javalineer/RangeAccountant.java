@@ -61,7 +61,11 @@ public class RangeAccountant {
 
     /** The int nearest to x. */
     static int saturate(long x) {
-        return (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, x));
+        int y = (int) x;
+        if (y == x) {
+            return y;
+        }
+        return x < 0 ? Integer.MIN_VALUE : Integer.MAX_VALUE;
     }
 
     /** The start of the read range of a request from start with nGhosts ghosts. */
@@ -77,9 +81,11 @@ public class RangeAccountant {
     @SuppressWarnings("AssignmentUsedAsCondition")
     public boolean isRangeOk(PartIntentKind kind, int startDesired, int endDesired, int nGhosts) {
         boolean ok;
-        int readStart = widenedStart(startDesired, nGhosts), readEnd = widenedEnd(endDesired, nGhosts);
+        int readStart, readEnd;
         switch (kind) {
             case ReadOnly:
+                readStart = widenedStart(startDesired, nGhosts);
+                readEnd = widenedEnd(endDesired, nGhosts);
                 if (ok = isReadOk(readStart, readEnd)) {
                     insertRead(new Range(readStart, readEnd));
                 }
@@ -90,6 +96,8 @@ public class RangeAccountant {
                 }
                 return ok;
             case ReadWrite:
+                readStart = widenedStart(startDesired, nGhosts);
+                readEnd = widenedEnd(endDesired, nGhosts);
                 if (ok = isReadOk(readStart, readEnd) && isWriteOk(startDesired, endDesired)) {
                     insertRead(new Range(readStart, readEnd));
                     insertWrite(startDesired, endDesired);

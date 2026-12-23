@@ -4,20 +4,27 @@ import java.util.Iterator;
 import java.util.List;
 
 public class ReadOnlyPartListView<E> extends PartListView<E> implements ReadView<E> {
+    // The readable local indices, [readBegin, readEnd): see PartListView.readBegin
+    private final int readBegin, readEnd;
+
     public ReadOnlyPartListView(List<E> underlying, int offset, int size, int ghostSize, int partitionNum, PartitionableList<E> source) {
         super(underlying, offset, size, ghostSize, partitionNum, source);
+        this.readBegin = readBegin(this.offset, this.ghostSize);
+        this.readEnd = readEnd(this.offset, this.size, this.ghostSize);
     }
 
     public ReadOnlyPartListView(List<E> underlying, int offset, int size, PartitionableList<E> source) {
-        super(underlying, offset, size, source);
+        this(underlying, offset, size, 0, 0, source);
     }
 
     public ReadOnlyPartListView(ReadOnlyPartListView<E> other, int offset, int size, int ghostSize) {
         super(other, offset, size, ghostSize);
+        this.readBegin = readBegin(this.offset, this.ghostSize);
+        this.readEnd = readEnd(this.offset, this.size, this.ghostSize);
     }
 
     public ReadOnlyPartListView(ReadOnlyPartListView<E> other, int offset, int size) {
-        super(other, offset, size);
+        this(other, offset, size, 0);
     }
 
     /*public static <E> ReadOnlyPartListView<E> newChecked(List<E> underlying, int offset, int size) {
@@ -63,7 +70,7 @@ public class ReadOnlyPartListView<E> extends PartListView<E> implements ReadView
 
     @Override
     public int readableSize() {
-        return readableSize;
+        return RangeAccountant.saturate((long) readEnd - readBegin);
     }
 
     @Override

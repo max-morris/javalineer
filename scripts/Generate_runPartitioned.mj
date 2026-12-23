@@ -38,10 +38,8 @@ fn mkViewInits(rwList: list<string>) -> string {
         let j = rw.0 + 1;
         push ##
 final var data${j} = list${j}.data;
-final var dataSize${j} = data${j}.size();
-final var lo${j} = partIndex(partNum, nChunks, dataSize${j}, nGhosts);
-final var hi${j} = partIndex(partNum + 1, nChunks, dataSize${j}, nGhosts);
-final var chunkSize${j} = PartCall.partSize(lo${j}, hi${j});
+final var lo${j} = call.chunkBegin(${rw.0}, partNum);
+final var chunkSize${j} = call.chunkSize(${rw.0}, partNum);
 final var view${j} = new ${rw.1}PartListView<>(data${j}, lo${j}, chunkSize${j}, nGhosts, partNum, list${j});
         ##;
     }).join("\n\n")

@@ -118,12 +118,9 @@ public final class PartitionableList<E> {
         @SuppressWarnings("unchecked")
         final var intermediate = (E[]) new Object[nChunks];
 
-        final var dataSize = data.size();
-
         call.start((partNum) -> {
-            final var lo = partIndex(partNum, nChunks, dataSize, nGhosts);
-            final var hi = partIndex(partNum + 1, nChunks, dataSize, nGhosts);
-            final var view = new ReadOnlyPartListView<>(data, lo, PartCall.partSize(lo, hi), nGhosts, partNum, this);
+            final var view = new ReadOnlyPartListView<>(data, call.chunkBegin(0, partNum), call.chunkSize(0, partNum),
+                                                        nGhosts, partNum, this);
             Pool.callCapturing(() -> chunkTask.apply(view)).whenComplete((res, e) -> {
                 if (e == null) {
                     intermediate[partNum] = res;
