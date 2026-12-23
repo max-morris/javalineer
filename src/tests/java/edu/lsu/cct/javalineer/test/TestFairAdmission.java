@@ -32,8 +32,10 @@ import java.util.function.Supplier;
  * <li>2, a chain of reads, each made inside the body of the one before, while a write is queued: under reader
  * preference the write is admitted after the whole chain, under fair admission after none of it;</li>
  * <li>3, the starvation demo: 16 strands each make 500 reads one after another, and one write is made as they start.
- * Under fair admission the write is admitted after at most a bounded number of reads (those already held or made when
- * the write was made); under reader preference the number is printed, not checked, since it depends on timing;</li>
+ * Under fair admission no read made after the write runs before it; under reader preference the number is printed,
+ * not checked, since it depends on timing. The number of reads begun between a count taken before the write is made
+ * and the write is printed under both policies: it also counts the reads made while the test's thread was on its way
+ * to make the write, so it has no bound;</li>
  * <li>4, a call that reads one list twice, with writes of that list made all along, completes (under fair admission
  * the list is admitted once for the call, or a write between the two admissions would deadlock it);</li>
  * <li>5, random calls on one to three of three lists, with random kinds and ranges, from four threads: every call
@@ -232,15 +234,22 @@ public class TestFairAdmission {
         }
     }
 
-    // The strand's read r: its body spins, and its completion makes read r + 1.
+    // The strand's read r: its body spins, and its completion makes read r + 1. A read made after the call that made
+    // the write returned (writeMade) has its first check after the write's, as the list's guard runs checks in the
+    // order in which they were made; late counts those that ran before the write.
     static void strandRead(PartitionableList<Integer> a, int r, AtomicInteger begun, AtomicBoolean writing,
-                           AtomicInteger overlaps, CountDownLatch strandsDone) {
+                           AtomicInteger overlaps, CountDownLatch strandsDone, AtomicBoolean writeMade,
+                           AtomicBoolean writeRan, AtomicInteger late) {
         if (r == READS) {
             strandsDone.countDown();
             return;
         }
+        boolean afterWrite = writeMade.get();
         PartitionableList.runPartitioned(1, a.read(), v -> {
             begun.incrementAndGet();
+            if (afterWrite && !writeRan.get()) {
+                late.incrementAndGet();
+            }
             if (writing.get()) {
                 overlaps.incrementAndGet();
             }
@@ -249,53 +258,63 @@ public class TestFairAdmission {
                 overlaps.incrementAndGet();
             }
         }).whenComplete((v, e) -> Pool.getPool().execute(
-                () -> strandRead(a, r + 1, begun, writing, overlaps, strandsDone)));
+                () -> strandRead(a, r + 1, begun, writing, overlaps, strandsDone, writeMade, writeRan, late)));
     }
 
-    static int starvationRun() throws Exception {
+    // Returns the reads begun between the count taken before the write was made and the write, and the reads made
+    // after the write that ran before it.
+    static int[] starvationRun() throws Exception {
         var a = PartitionableList.of(64, i -> i);
         var begun = new AtomicInteger();
         var writing = new AtomicBoolean();
         var overlaps = new AtomicInteger();
         var strandsDone = new CountDownLatch(STRANDS);
         var atWrite = new AtomicInteger(-1);
+        var writeMade = new AtomicBoolean();
+        var writeRan = new AtomicBoolean();
+        var late = new AtomicInteger();
         // Each strand starts in the pool, and makes its next read from a new pool task (not inline in the release of
         // the read before, which would run the strand on one stack); the write is made as the strands get going.
         for (int s = 0; s < STRANDS; s++) {
-            Pool.getPool().execute(() -> strandRead(a, 0, begun, writing, overlaps, strandsDone));
+            Pool.getPool().execute(
+                    () -> strandRead(a, 0, begun, writing, overlaps, strandsDone, writeMade, writeRan, late));
         }
         while (begun.get() < STRANDS) {
             Thread.onSpinWait();
         }
         int atIssue = begun.get();
         var w = PartitionableList.runPartitioned(1, a.write(), v -> {
+            writeRan.set(true);
             writing.set(true);
             atWrite.set(begun.get());
             spin(20_000);
             writing.set(false);
         });
+        writeMade.set(true);
         w.get(TIMEOUT_SECONDS, TimeUnit.SECONDS);
         check(strandsDone.await(TIMEOUT_SECONDS, TimeUnit.SECONDS), "every strand finishes its reads");
         check(overlaps.get() == 0, "no read ran alongside the write, got " + overlaps.get());
         check(begun.get() == STRANDS * READS, "every read ran, got " + begun.get());
-        return atWrite.get() - atIssue;
+        return new int[]{atWrite.get() - atIssue, late.get()};
     }
 
     static void starvation() throws Exception {
         int runs = 5;
         var counts = new ArrayList<Integer>();
+        var lates = new ArrayList<Integer>();
         for (int i = 0; i < runs; i++) {
-            int passed = starvationRun();
-            counts.add(passed);
+            int[] passed = starvationRun();
+            counts.add(passed[0]);
+            lates.add(passed[1]);
             if (FAIR) {
-                // Held or made before the write's first check: at most one read per strand for each (a strand makes
-                // its next read only when the one before is over), so 2 * STRANDS; anything later goes behind it.
-                check(passed <= 2 * STRANDS, "the write was admitted after " + passed + " reads made after it, more "
-                        + "than " + (2 * STRANDS));
+                // A read made after the write has its first check after the write's, and is refused until the write
+                // is released. The count from before the write has no bound: see the class comment.
+                check(passed[1] == 0, passed[1] + " reads made after the write ran before it");
             }
         }
-        System.out.println("  starvation: reads begun after the write was made and before it ran, in " + runs
-                + " runs of " + STRANDS + " x " + READS + ": " + counts);
+        System.out.println("  starvation: reads begun after a count taken before the write, until it ran, in "
+                + runs + " runs of " + STRANDS + " x " + READS + ": " + counts);
+        System.out.println("  starvation: reads made after the write that ran before it: " + lates);
     }
 
     static void sameListTwice() throws Exception {
