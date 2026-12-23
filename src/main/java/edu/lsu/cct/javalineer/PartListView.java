@@ -6,6 +6,9 @@ public abstract class PartListView<E> implements View<E> {
     protected final List<E> underlying;
     protected final int offset, size, ghostSize, partitionNum;
     protected final PartitionableList<E> source;
+    // The local indices that a readable view reads: [readBegin, readEnd), which is [-ghostSize, size + ghostSize), cut to
+    // the indices i for which offset + i does not wrap around. readableSize is the saturated difference.
+    final int readBegin, readEnd, readableSize;
 
     public PartListView(List<E> underlying, int offset, int size, int ghostSize, int partitionNum, PartitionableList<E> source) {
         this.underlying = underlying;
@@ -14,6 +17,16 @@ public abstract class PartListView<E> implements View<E> {
         this.ghostSize = ghostSize;
         this.partitionNum = partitionNum;
         this.source = source;
+        this.readBegin = clampIndex(offset, -(long) ghostSize);
+        this.readEnd = clampIndex(offset, (long) size + ghostSize);
+        this.readableSize = RangeAccountant.saturate((long) readEnd - readBegin);
+    }
+
+    // The int nearest to i whose sum with offset is an int too.
+    private static int clampIndex(int offset, long i) {
+        long min = (long) Integer.MIN_VALUE - Math.min(offset, 0);
+        long max = (long) Integer.MAX_VALUE - Math.max(offset, 0);
+        return (int) Math.max(min, Math.min(max, i));
     }
 
     public PartListView(List<E> underlying, int offset, int size, PartitionableList<E> source) {

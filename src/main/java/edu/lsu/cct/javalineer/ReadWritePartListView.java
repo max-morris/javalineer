@@ -46,7 +46,7 @@ public class ReadWritePartListView<E> extends PartListView<E> implements ReadWri
 
     @Override
     public E get(int i) {
-        if (i < -ghostSize || i >= size + ghostSize) {
+        if (i < readBegin || i >= readEnd) {
             throw new IndexOutOfBoundsException(i);
         }
         return getUnchecked(i);
@@ -61,14 +61,14 @@ public class ReadWritePartListView<E> extends PartListView<E> implements ReadWri
     }
 
     public double getDouble(int i) {
-        if (i < -ghostSize || i >= size + ghostSize) {
+        if (i < readBegin || i >= readEnd) {
             throw new IndexOutOfBoundsException(i);
         }
         return readDouble(offset + i);
     }
 
     public int getInt(int i) {
-        if (i < -ghostSize || i >= size + ghostSize) {
+        if (i < readBegin || i >= readEnd) {
             throw new IndexOutOfBoundsException(i);
         }
         return readInt(offset + i);
@@ -90,7 +90,7 @@ public class ReadWritePartListView<E> extends PartListView<E> implements ReadWri
 
     @Override
     public int readableSize() {
-        return size + 2*ghostSize;
+        return readableSize;
     }
 
     @Override
@@ -110,12 +110,12 @@ public class ReadWritePartListView<E> extends PartListView<E> implements ReadWri
 
     @Override
     public int begin() {
-        return -ghostSize;
+        return readBegin;
     }
 
     @Override
     public int end() {
-        return size + ghostSize;
+        return readEnd;
     }
 
     @Override
@@ -130,11 +130,11 @@ public class ReadWritePartListView<E> extends PartListView<E> implements ReadWri
 
     @Override
     public int sourceBegin() {
-        return offset - ghostSize;
+        return offset + readBegin;
     }
 
     @Override
     public int sourceEnd() {
-        return offset + size + ghostSize;
+        return offset + readEnd;
     }
 }

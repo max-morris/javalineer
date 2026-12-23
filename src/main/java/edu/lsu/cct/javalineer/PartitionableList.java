@@ -73,11 +73,17 @@ public final class PartitionableList<E> {
         return new PartitionableList<>(new IntList(contents));
     }
 
+    /**
+     * The start of part number part (the end of the one before it) of a list of size cells split into numParts parts,
+     * with nGhosts cells left out at each end, for 0 <= part <= numParts. Computed in long arithmetic and saturated to
+     * the int range, so it never wraps around. It does not decrease with part when the list has room for its ghosts
+     * (size >= 2 * nGhosts). When the list has no room, it does not increase with part, and every part is empty.
+     */
     public static int partIndex(int part, int numParts, int size, int nGhosts) {
-        int writableSize = size - 2 * nGhosts;
-        int n = writableSize / numParts;
-        int r = writableSize % numParts;
-        return n * part + Math.min(part, r) + nGhosts;
+        long writableSize = size - 2L * nGhosts;
+        long n = writableSize / numParts;
+        long r = writableSize % numParts;
+        return RangeAccountant.saturate(n * part + Math.min(part, r) + nGhosts);
     }
 
     public ReadOnlyPartIntent<E> read() {
@@ -117,7 +123,7 @@ public final class PartitionableList<E> {
         call.start((partNum) -> {
             final var lo = partIndex(partNum, nChunks, dataSize, nGhosts);
             final var hi = partIndex(partNum + 1, nChunks, dataSize, nGhosts);
-            final var view = new ReadOnlyPartListView<>(data, lo, hi - lo, nGhosts, partNum, this);
+            final var view = new ReadOnlyPartListView<>(data, lo, PartCall.partSize(lo, hi), nGhosts, partNum, this);
             Pool.callCapturing(() -> chunkTask.apply(view)).whenComplete((res, e) -> {
                 if (e == null) {
                     intermediate[partNum] = res;

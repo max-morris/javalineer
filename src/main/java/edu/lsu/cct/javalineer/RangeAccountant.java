@@ -12,6 +12,10 @@ import java.util.Set;
  * write range it overlaps, and two read ranges never conflict. A request (a kind and a range, from {@link PartCall})
  * conflicts with another request when either one, held, would refuse the other.
  * <p>
+ * A read range is the request's range widened by its ghosts, computed in long arithmetic and saturated to the int range
+ * ({@link #widenedStart}, {@link #widenedEnd}). A list's last index is at most Integer.MAX_VALUE - 1, so the saturated
+ * range still covers every cell of the exact one.
+ * <p>
  * <b>Admission policy.</b> Every request is checked under the list's guard, when it is made and again after every
  * release, until it is admitted (PartCall.admitFrom). A request is <i>queued</i> from its first refused check
  * until it is admitted. There are two policies, chosen once per JVM by the system property
@@ -55,13 +59,29 @@ public class RangeAccountant {
      */
     private ArrayList<Queued> queued;
 
+    /** The int nearest to x. */
+    static int saturate(long x) {
+        return (int) Math.max(Integer.MIN_VALUE, Math.min(Integer.MAX_VALUE, x));
+    }
+
+    /** The start of the read range of a request from start with nGhosts ghosts. */
+    static int widenedStart(int start, int nGhosts) {
+        return saturate((long) start - nGhosts);
+    }
+
+    /** The (exclusive) end of the read range of a request up to end with nGhosts ghosts. */
+    static int widenedEnd(int end, int nGhosts) {
+        return saturate((long) end + nGhosts);
+    }
+
     @SuppressWarnings("AssignmentUsedAsCondition")
     public boolean isRangeOk(PartIntentKind kind, int startDesired, int endDesired, int nGhosts) {
         boolean ok;
+        int readStart = widenedStart(startDesired, nGhosts), readEnd = widenedEnd(endDesired, nGhosts);
         switch (kind) {
             case ReadOnly:
-                if (ok = isReadOk(startDesired - nGhosts, endDesired + nGhosts)) {
-                    insertRead(new Range(startDesired - nGhosts, endDesired + nGhosts));
+                if (ok = isReadOk(readStart, readEnd)) {
+                    insertRead(new Range(readStart, readEnd));
                 }
                 return ok;
             case WriteOnly:
@@ -70,8 +90,8 @@ public class RangeAccountant {
                 }
                 return ok;
             case ReadWrite:
-                if (ok = isReadOk(startDesired - nGhosts, endDesired + nGhosts) && isWriteOk(startDesired, endDesired)) {
-                    insertRead(new Range(startDesired - nGhosts, endDesired + nGhosts));
+                if (ok = isReadOk(readStart, readEnd) && isWriteOk(startDesired, endDesired)) {
+                    insertRead(new Range(readStart, readEnd));
                     insertWrite(startDesired, endDesired);
                 }
                 return ok;
@@ -128,7 +148,7 @@ public class RangeAccountant {
         Range rr;
         switch (kind) {
             case ReadOnly:
-                rr = new Range(startDesired - nGhosts, endDesired + nGhosts);
+                rr = new Range(widenedStart(startDesired, nGhosts), widenedEnd(endDesired, nGhosts));
                 assert readRanges.containsKey(rr);
                 removeRead(rr);
                 break;
@@ -136,7 +156,7 @@ public class RangeAccountant {
                 removeWrite(startDesired, endDesired);
                 break;
             case ReadWrite:
-                rr = new Range(startDesired - nGhosts, endDesired + nGhosts);
+                rr = new Range(widenedStart(startDesired, nGhosts), widenedEnd(endDesired, nGhosts));
                 assert readRanges.containsKey(rr);
                 removeRead(rr);
                 removeWrite(startDesired, endDesired);
@@ -223,8 +243,8 @@ public class RangeAccountant {
         Queued(Object requester, PartIntentKind kind, int start, int end, int nGhosts) {
             this.requester = requester;
             this.reads = kind != PartIntentKind.WriteOnly;
-            this.readStart = start - nGhosts;
-            this.readEnd = end + nGhosts;
+            this.readStart = widenedStart(start, nGhosts);
+            this.readEnd = widenedEnd(end, nGhosts);
             this.writes = kind != PartIntentKind.ReadOnly && start < end;
             this.writeStart = start;
             this.writeEnd = end;
@@ -237,7 +257,7 @@ public class RangeAccountant {
          */
         boolean conflicts(PartIntentKind kind, int start, int end, int nGhosts) {
             if (kind != PartIntentKind.WriteOnly && writes
-                && overlaps(start - nGhosts, end + nGhosts, writeStart, writeEnd)) {
+                && overlaps(widenedStart(start, nGhosts), widenedEnd(end, nGhosts), writeStart, writeEnd)) {
                 return true;
             }
             if (kind != PartIntentKind.ReadOnly && start < end) {

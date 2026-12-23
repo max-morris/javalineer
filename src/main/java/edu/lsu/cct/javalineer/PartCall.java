@@ -10,12 +10,12 @@ import java.util.concurrent.atomic.AtomicReference;
  * The admission, parts and release of one runPartitioned, runPartitionedFut or reducePartitioned call.
  * <p>
  * The call takes one range per list, the union of its parts' ranges (for a list with nGhosts ghosts and parts covering
- * [lo, hi), the write range is [lo, hi) and the read range [lo - nGhosts, hi + nGhosts)), through one condition on
- * that list's RangeAccountant. Its parts then run with no further accounting, and the last part to finish releases
- * the call's ranges (one guarded release and signalAll per list) and only then completes the call's future, so the
- * future completes when every range of the call is free again. Per call that is L conditions and L releases for L
- * lists, instead of a condition and a release per part per list, and the RangeAccountants hold a range per call, not
- * per part.
+ * [lo, hi), the write range is [lo, hi) and the read range [lo - nGhosts, hi + nGhosts), its ends saturated to the int
+ * range), through one condition on that list's RangeAccountant. Its parts then run with no further accounting, and the
+ * last part to finish releases the call's ranges (one guarded release and signalAll per list) and only then completes
+ * the call's future, so the future completes when every range of the call is free again. Per call that is L conditions
+ * and L releases for L lists, instead of a condition and a release per part per list, and the RangeAccountants hold a
+ * range per call, not per part.
  * <p>
  * What this gives up: a part of a later call can no longer start as soon as the parts of an earlier call which it
  * overlaps are over; it waits for the whole earlier call. Mutual exclusion among calls is unchanged (the union covers
@@ -143,6 +143,9 @@ final class PartCall {
      * every part's writable range (their hull: for parts with gaps between them, the gaps are taken too, which
      * excludes other calls on the gaps; coarser, never unsafe).
      * <p>
+     * A part whose end is before its start is empty: it is taken as [start, start) here, so the hull, the check below
+     * and the part's view agree on it. Like every empty part it counts in the hull, since its view may read ghosts.
+     * <p>
      * Unless every intent is a read, the parts' writable ranges must be disjoint (adjacent is fine, and an empty range
      * conflicts with nothing), or this throws IllegalArgumentException naming two that overlap. Only the writable
      * ranges are compared: ghosts widen a part's read range, and that may overlap another part's. The parts read here
@@ -156,7 +159,7 @@ final class PartCall {
         int begin = Integer.MAX_VALUE, end = Integer.MIN_VALUE;
         for (int p = 0; p < nParts; p++) {
             partBegin[p] = ranges.getWritableBegin(p);
-            partEnd[p] = ranges.getWritableEnd(p);
+            partEnd[p] = Math.max(partBegin[p], ranges.getWritableEnd(p));
             begin = Math.min(begin, partBegin[p]);
             end = Math.max(end, partEnd[p]);
         }
@@ -203,9 +206,18 @@ final class PartCall {
         return partBegin[p];
     }
 
-    /** The end of part p's writable range in a call made by {@link #ofRanges}. */
+    /** The end of part p's writable range in a call made by {@link #ofRanges}: never before its start. */
     int partEnd(int p) {
         return partEnd[p];
+    }
+
+    /**
+     * The size of a part's view over [lo, hi), saturated to the int range. A difference taken in int arithmetic could
+     * wrap around into a positive size for an inverted range. It is negative for an inverted part of {@link #ofChunks}
+     * (a list with no room for its ghosts): such a part writes nothing and reads [lo - nGhosts, hi + nGhosts).
+     */
+    static int partSize(int lo, int hi) {
+        return RangeAccountant.saturate((long) hi - lo);
     }
 
     /**

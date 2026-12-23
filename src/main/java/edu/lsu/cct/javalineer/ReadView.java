@@ -8,18 +8,17 @@ interface ReadView<T> extends View<T>, Iterable<T> {
 
     static <T> Iterator<T> getViewIterator(final ReadView<T> readView) {
         return new Iterator<>() {
-            private int idx = 0;
-            private final int size = readView.readableSize();
-            private final int ghostSize = readView.ghostSize();
+            private int idx = readView.begin();
+            private final int end = readView.end();
 
             @Override
             public boolean hasNext() {
-                return idx < size;
+                return idx < end;
             }
 
             @Override
             public T next() {
-                return readView.getUnchecked(idx++ - ghostSize);
+                return readView.getUnchecked(idx++);
             }
         };
     }

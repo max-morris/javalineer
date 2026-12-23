@@ -41,21 +41,21 @@ public class ReadOnlyPartListView<E> extends PartListView<E> implements ReadView
 
     @Override
     public E get(int i) {
-        if (i < -ghostSize || i >= size + ghostSize) {
+        if (i < readBegin || i >= readEnd) {
             throw new IndexOutOfBoundsException(i);
         }
         return getUnchecked(i);
     }
 
     public double getDouble(int i) {
-        if (i < -ghostSize || i >= size + ghostSize) {
+        if (i < readBegin || i >= readEnd) {
             throw new IndexOutOfBoundsException(i);
         }
         return readDouble(offset + i);
     }
 
     public int getInt(int i) {
-        if (i < -ghostSize || i >= size + ghostSize) {
+        if (i < readBegin || i >= readEnd) {
             throw new IndexOutOfBoundsException(i);
         }
         return readInt(offset + i);
@@ -63,7 +63,7 @@ public class ReadOnlyPartListView<E> extends PartListView<E> implements ReadView
 
     @Override
     public int readableSize() {
-        return size + 2*ghostSize;
+        return readableSize;
     }
 
     @Override
@@ -83,12 +83,12 @@ public class ReadOnlyPartListView<E> extends PartListView<E> implements ReadView
 
     @Override
     public int begin() {
-        return -ghostSize;
+        return readBegin;
     }
 
     @Override
     public int end() {
-        return size + ghostSize;
+        return readEnd;
     }
 
     @Override
@@ -103,11 +103,11 @@ public class ReadOnlyPartListView<E> extends PartListView<E> implements ReadView
 
     @Override
     public int sourceBegin() {
-        return offset - ghostSize;
+        return offset + readBegin;
     }
 
     @Override
     public int sourceEnd() {
-        return offset + size + ghostSize;
+        return offset + readEnd;
     }
 }
