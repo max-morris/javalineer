@@ -23,6 +23,9 @@ import java.util.function.Supplier;
  * Before the change, a part signaled the call's latch before releasing, so the future completed with the releases
  * still queued behind the held guard, and every case here fails (run one case with its number, 0 to 4, as the
  * argument).
+ * <p>
+ * In cases 0 to 3 every part blocks until all parts run. The debug pool runs one task at a time, on the thread that
+ * submits it, so there the first part would block the call before the next part is submitted: these cases are skipped.
  */
 public class TestPartitionedRelease {
     static final long TIMEOUT_SECONDS = 30;
@@ -233,11 +236,17 @@ public class TestPartitionedRelease {
         Pool.setTaskFailureHandler(t -> { });
         // An argument (0 to 4) runs just that case, once
         int only = args.length > 0 ? Integer.parseInt(args[0]) : -1;
+        boolean blocking = !TestDebugPoolQueue.isDebugPool();
+        if (!blocking) {
+            System.out.println("Cases 0 to 3 are skipped on the debug pool, which runs one task at a time");
+        }
         for (int round = 0; round < (only < 0 ? 3 : 1); round++) {
-            if (only < 0 || only == 0) runPartitionedCase("nChunks", 3, false, false);
-            if (only < 0 || only == 1) runPartitionedCase("ranges", 3, true, false);
-            if (only < 0 || only == 2) runPartitionedCase("nChunks, a part throws", 3, false, true);
-            if (only < 0 || only == 3) runPartitionedCase("ranges, a part throws", 3, true, true);
+            if (blocking) {
+                if (only < 0 || only == 0) runPartitionedCase("nChunks", 3, false, false);
+                if (only < 0 || only == 1) runPartitionedCase("ranges", 3, true, false);
+                if (only < 0 || only == 2) runPartitionedCase("nChunks, a part throws", 3, false, true);
+                if (only < 0 || only == 3) runPartitionedCase("ranges, a part throws", 3, true, true);
+            }
             if (only < 0 || only == 4) reduceCase();
         }
         System.out.println("TestPartitionedRelease passed (" + checks + " checks)");
