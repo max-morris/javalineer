@@ -57,11 +57,10 @@ final class PartCall {
     private final int[] lo, hi;
     // A provider's parts as they were read at the call and checked (ofRanges); null for parts split by partIndex
     private final int[] partBegin, partEnd;
-    // For parts split by partIndex (ofChunks), two ints per list j; null for a provider's parts. If exactChunks, the
-    // quotient (at 2 * j) and the remainder (at 2 * j + 1) of the list's writable size by the number of parts, from
-    // which chunkBegin and chunkSize compute a part without a division. Otherwise the list's size (at 2 * j).
-    private final int[] chunks;
-    private final boolean exactChunks;
+    // For parts split by partIndex (ofChunks), per list the quotient of its writable size by the number of parts, from
+    // which chunkBegin and chunkSize compute a part without a division; null for a provider's parts, and for a call
+    // whose parts need partIndex's saturation (ofWideChunks), which has each list's size instead
+    private final int[] quotients, sizes;
     private final int nGhosts;
     private final int nParts;
     // The parts whose body has not returned yet: the last one to return releases the call's ranges
@@ -80,7 +79,7 @@ final class PartCall {
     private boolean queued = false;
 
     private PartCall(int nParts, int nGhosts, PartitionableList<?>[] lists, PartIntentKind[] kinds, int[] lo, int[] hi,
-                     int[] partBegin, int[] partEnd, int[] chunks, boolean exactChunks) {
+                     int[] partBegin, int[] partEnd, int[] quotients, int[] sizes) {
         if (nParts < 0) {
             throw new IllegalArgumentException("a partitioned call of " + nParts + " parts");
         }
@@ -90,8 +89,8 @@ final class PartCall {
         this.hi = hi;
         this.partBegin = partBegin;
         this.partEnd = partEnd;
-        this.chunks = chunks;
-        this.exactChunks = exactChunks;
+        this.quotients = quotients;
+        this.sizes = sizes;
         this.nGhosts = nGhosts;
         this.nParts = nParts;
         this.remaining = new AtomicInteger(nParts);
@@ -134,37 +133,46 @@ final class PartCall {
      * parts' writable ranges are disjoint: partIndex does not decrease with the part when the list has room for its
      * ghosts, and when it does not, every writable range is empty. Ghosts widen only the read ranges.
      * <p>
-     * Each list's size is read once, here: the parts split the size that the call's range was computed from.
+     * Each list's size is read here, not by the parts: they split the size that the call's range was computed from.
      * A list that grows before the parts run must have had room for its ghosts here (size >= 2 * nGhosts). Otherwise a
      * part can read new cells that lie outside the range held: its ghosts reach past the end that the list had.
      */
     static PartCall ofChunks(int nChunks, int nGhosts, PartitionableList<?>[] lists, PartIntentKind[] kinds) {
         var lo = new int[lists.length];
         var hi = new int[lists.length];
-        var chunks = new int[2 * lists.length];
-        // With no ghosts below 0, partIndex is an int without saturation for every part. If the writable sizes are ints
-        // too, so are the sizes of the parts.
-        boolean exact = nGhosts >= 0;
+        var quotients = new int[lists.length];
+        for (int j = 0; nChunks > 0 && j < lists.length; j++) {
+            int size = lists[j].data.size();
+            // With no ghosts below 0, partIndex is an int without saturation for every part. If the writable size is an
+            // int too, so are the sizes of the parts.
+            if (nGhosts < 0 || size - 2L * nGhosts < Integer.MIN_VALUE) {
+                return ofWideChunks(nChunks, nGhosts, lists, kinds);
+            }
+            int writableSize = size - 2 * nGhosts;
+            int quotient = writableSize / nChunks;
+            quotients[j] = quotient;
+            // partIndex(0) and partIndex(nChunks)
+            lo[j] = Math.min(0, writableSize - quotient * nChunks) + nGhosts;
+            hi[j] = size - nGhosts;
+        }
+        return new PartCall(nChunks, nGhosts, lists, kinds, lo, hi, null, null, quotients, null);
+    }
+
+    // The rare case of ofChunks: with ghosts below 0, or a writable size that is not an int. It is a method of its own
+    // to keep ofChunks small: the JIT does not inline a method compiled into more than 2500 bytes (InlineSmallCode),
+    // and inlined into its callers, ofChunks has a constant number of lists.
+    private static PartCall ofWideChunks(int nChunks, int nGhosts, PartitionableList<?>[] lists,
+                                         PartIntentKind[] kinds) {
+        var lo = new int[lists.length];
+        var hi = new int[lists.length];
+        var sizes = new int[lists.length];
         for (int j = 0; j < lists.length; j++) {
             int size = lists[j].data.size();
-            chunks[2 * j] = size;
-            exact &= size - 2L * nGhosts >= Integer.MIN_VALUE;
+            sizes[j] = size;
+            lo[j] = PartitionableList.partIndex(0, nChunks, size, nGhosts);
+            hi[j] = PartitionableList.partIndex(nChunks, nChunks, size, nGhosts);
         }
-        for (int j = 0; nChunks > 0 && j < lists.length; j++) {
-            int size = chunks[2 * j];
-            if (exact) {
-                int writableSize = size - 2 * nGhosts;
-                int quotient = writableSize / nChunks, remainder = writableSize - quotient * nChunks;
-                chunks[2 * j] = quotient;
-                chunks[2 * j + 1] = remainder;
-                lo[j] = Math.min(0, remainder) + nGhosts;
-                hi[j] = size - nGhosts;
-            } else {
-                lo[j] = PartitionableList.partIndex(0, nChunks, size, nGhosts);
-                hi[j] = PartitionableList.partIndex(nChunks, nChunks, size, nGhosts);
-            }
-        }
-        return new PartCall(nChunks, nGhosts, lists, kinds, lo, hi, null, null, chunks, exact);
+        return new PartCall(nChunks, nGhosts, lists, kinds, lo, hi, null, null, null, sizes);
     }
 
     /**
@@ -199,7 +207,7 @@ final class PartCall {
         var hi = new int[lists.length];
         Arrays.fill(lo, begin);
         Arrays.fill(hi, end);
-        var call = new PartCall(nParts, nGhosts, lists, kinds, lo, hi, partBegin, partEnd, null, false);
+        var call = new PartCall(nParts, nGhosts, lists, kinds, lo, hi, partBegin, partEnd, null, null);
         for (var kind : kinds) {
             if (kind != PartIntentKind.ReadOnly) {
                 checkPartsDisjoint(partBegin, partEnd);
@@ -242,19 +250,24 @@ final class PartCall {
 
     /** The start of part p on list j in a call made by {@link #ofChunks}: partIndex(p). */
     int chunkBegin(int j, int p) {
-        if (exactChunks) {
+        if (quotients != null) {
             // The exact value is an int, so int arithmetic gives it even if the product wraps around
-            return chunks[2 * j] * p + Math.min(p, chunks[2 * j + 1]) + nGhosts;
+            return quotients[j] * p + Math.min(p, chunkRemainder(j)) + nGhosts;
         }
-        return PartitionableList.partIndex(p, nParts, chunks[2 * j], nGhosts);
+        return PartitionableList.partIndex(p, nParts, sizes[j], nGhosts);
     }
 
     /** The size of part p's view on list j in a call made by {@link #ofChunks}: see {@link #partSize}. */
     int chunkSize(int j, int p) {
-        if (exactChunks) {
-            return chunks[2 * j] + (p < chunks[2 * j + 1] ? 1 : 0);
+        if (quotients != null) {
+            return quotients[j] + (p < chunkRemainder(j) ? 1 : 0);
         }
         return partSize(chunkBegin(j, p), chunkBegin(j, p + 1));
+    }
+
+    // The remainder of list j's writable size by the number of parts: hi is the list's size less nGhosts (ofChunks)
+    private int chunkRemainder(int j) {
+        return hi[j] - nGhosts - quotients[j] * nParts;
     }
 
     /**
