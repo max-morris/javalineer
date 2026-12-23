@@ -135,6 +135,8 @@ final class PartCall {
      * ghosts, and when it does not, every writable range is empty. Ghosts widen only the read ranges.
      * <p>
      * Each list's size is read once, here: the parts split the size that the call's range was computed from.
+     * A list that grows before the parts run must have had room for its ghosts here (size >= 2 * nGhosts). Otherwise a
+     * part can read new cells that lie outside the range held: its ghosts reach past the end that the list had.
      */
     static PartCall ofChunks(int nChunks, int nGhosts, PartitionableList<?>[] lists, PartIntentKind[] kinds) {
         var lo = new int[lists.length];
