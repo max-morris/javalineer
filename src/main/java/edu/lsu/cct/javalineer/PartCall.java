@@ -136,6 +136,9 @@ final class PartCall {
      * Each list's size is read here, not by the parts: they split the size that the call's range was computed from.
      * A list that grows before the parts run must have had room for its ghosts here (size >= 2 * nGhosts). Otherwise a
      * part can read new cells that lie outside the range held: its ghosts reach past the end that the list had.
+     * <p>
+     * Keep this method small: C2 does not inline a method compiled into more than 2500 bytes (InlineSmallCode), and
+     * this one compiles into about 2250 (JDK 25, x86-64); at about 2700, an earlier version was not inlined.
      */
     static PartCall ofChunks(int nChunks, int nGhosts, PartitionableList<?>[] lists, PartIntentKind[] kinds) {
         var lo = new int[lists.length];
@@ -159,8 +162,7 @@ final class PartCall {
     }
 
     // The rare case of ofChunks: with ghosts below 0, or a writable size that is not an int. It is a method of its own
-    // to keep ofChunks small: the JIT does not inline a method compiled into more than 2500 bytes (InlineSmallCode),
-    // and inlined into its callers, ofChunks has a constant number of lists.
+    // to keep ofChunks small enough to be inlined into its callers, where the number of lists is a constant.
     private static PartCall ofWideChunks(int nChunks, int nGhosts, PartitionableList<?>[] lists,
                                          PartIntentKind[] kinds) {
         var lo = new int[lists.length];
@@ -265,7 +267,9 @@ final class PartCall {
         return partSize(chunkBegin(j, p), chunkBegin(j, p + 1));
     }
 
-    // The remainder of list j's writable size by the number of parts: hi is the list's size less nGhosts (ofChunks)
+    // The remainder of list j's writable size by the number of parts: hi is the list's size less nGhosts (ofChunks).
+    // hi[j] is partIndex(nParts) of this list also under fair admission, where the constructor widens a repeated
+    // list's first position: every position of one list has the same end.
     private int chunkRemainder(int j) {
         return hi[j] - nGhosts - quotients[j] * nParts;
     }
